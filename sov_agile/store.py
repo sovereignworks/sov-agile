@@ -101,13 +101,17 @@ class AgileStore:
         return row
 
     @atomic
-    def _principal_scope(self, principal_id):
+    def _principal_kind(self, principal_id):
         rows = self._all('SELECT kind, active FROM principals WHERE id = %s',
                          (principal_id,))
         if not rows or rows[0]['active'] is not True:
             raise PermissionError('active_principal_required')
+        return rows[0]['kind']
+
+    def _principal_scope(self, principal_id):
+        kind = self._principal_kind(principal_id)
         return {'human': 'human', 'po': 'po', 'agent': 'factory',
-                'service': 'factory'}.get(rows[0]['kind'], 'reader')
+                'service': 'factory'}.get(kind, 'reader')
 
     def _version(self, vision, authored_by, rationale):
         digest = sha256_canonical({'title': vision['title'], 'body': vision['body'],
@@ -151,15 +155,16 @@ class AgileStore:
     @atomic
     def upsert_principal(self, id: str, kind: str, display_name: str, *,
                          model_family: str = None, charter_commit_sha: str = None,
-                         verify_key_ref: str = None) -> dict:
+                         verify_key_ref: str = None, active: bool = True) -> dict:
         return self._one('''INSERT INTO principals
-            (id, kind, display_name, model_family, charter_commit_sha, verify_key_ref)
-            VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO UPDATE SET
+            (id, kind, display_name, model_family, charter_commit_sha, verify_key_ref, active)
+            VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO UPDATE SET
             kind = EXCLUDED.kind, display_name = EXCLUDED.display_name,
             model_family = EXCLUDED.model_family,
             charter_commit_sha = EXCLUDED.charter_commit_sha,
-            verify_key_ref = EXCLUDED.verify_key_ref RETURNING *''',
-            (id, kind, display_name, model_family, charter_commit_sha, verify_key_ref))
+            verify_key_ref = EXCLUDED.verify_key_ref,
+            active = EXCLUDED.active RETURNING *''',
+            (id, kind, display_name, model_family, charter_commit_sha, verify_key_ref, active))
 
     @atomic
     def upsert_program(self, code: str, title: str, *, description: str = '',
