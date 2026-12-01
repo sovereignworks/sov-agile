@@ -1,0 +1,369 @@
+"""Authenticated HTTP action endpoint and MCP-compatible tool catalog."""
+from datetime import date, datetime
+from decimal import Decimal
+from hmac import compare_digest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from inspect import Parameter, signature
+from ipaddress import ip_address
+import json
+import math
+from socket import getaddrinfo, SOCK_STREAM
+from uuid import UUID
+
+from psycopg import IntegrityError
+
+from . import __version__
+from .store import AgileStore
+
+# Findings addressed: shared HTTP/MCP scope enforcement and caller-bound memory.
+# Direct dispatch remains a trusted in-process interface.
+# Validation finding: transport tests and scrub_gate were not run in this read lane.
+MAX_BODY = 2 * 1024 * 1024
+_PAYLOAD_REJECTED = object()
+OPERATIONS = (
+    'upsert_principal', 'upsert_program', 'list_programs',
+    'create_vision', 'revise_vision', 'list_visions', 'create_mvp', 'list_mvps',
+    'create_story', 'update_story', 'transition_story', 'rank_stories',
+    'story_history', 'query_backlog', 'plan_sprint', 'list_sprints',
+    'pause_sprint', 'resume_sprint', 'close_sprint', 'record_evidence',
+    'record_delivery', 'record_decision', 'sign_approval', 'artifact_content_sha256',
+    'request_review', 'claim_review', 'record_review_verdict', 'record_review_merge',
+    'record_observation', 'propose_feedback_story', 'po_remember', 'po_recall',
+)
+READ_OPS = frozenset((
+    'list_programs', 'list_visions', 'list_mvps', 'list_sprints', 'story_history',
+    'query_backlog', 'artifact_content_sha256', 'po_recall',
+))
+SCOPE_OPS = {
+    'reader': READ_OPS,
+    'factory': READ_OPS | frozenset((
+        'transition_story', 'record_evidence', 'record_delivery', 'request_review',
+        'claim_review', 'record_review_verdict', 'record_review_merge',
+        'record_observation', 'propose_feedback_story',
+    )),
+    'po': READ_OPS | frozenset((
+        'upsert_program', 'create_vision', 'revise_vision', 'create_mvp',
+        'create_story', 'update_story', 'rank_stories', 'plan_sprint',
+        'pause_sprint', 'resume_sprint', 'close_sprint', 'record_decision',
+        'propose_feedback_story', 'po_remember', 'po_recall',
+    )),
+    'human': frozenset(OPERATIONS),
+    'admin': frozenset(OPERATIONS),
+}
+IDENTITY_FIELDS = (
+    'authored_by', 'actor_id', 'recorded_by', 'delivered_by',
+    'decided_by', 'signer_id', 'reviewer_id',
+)
+JSON_TYPES = {str: 'string', bool: 'boolean', int: 'integer', dict: 'object', list: 'array'}
+
+
+def _parameters(op):
+    return {name: parameter for name, parameter in signature(
+        getattr(AgileStore, op)).parameters.items() if name != 'self'}
+
+
+def tool_catalog() -> list:
+    tools = []
+    for op in OPERATIONS:
+        properties, required = {}, []
+        for name, parameter in _parameters(op).items():
+            kind = JSON_TYPES[parameter.annotation]
+            field = {'type': [kind, 'null'] if parameter.default is None else kind}
+            if parameter.default is Parameter.empty:
+                required.append(name)
+            else:
+                field['default'] = parameter.default
+            properties[name] = field
+        tools.append({'name': op, 'description': op.replace('_', ' '), 'inputSchema': {
+            'type': 'object', 'properties': properties, 'required': required,
+            'additionalProperties': False,
+        }})
+    return tools
+
+
+def _validate_args(op, args):
+    if not isinstance(op, str) or op not in OPERATIONS:
+        raise ValueError('unknown_operation')
+    if not isinstance(args, dict):
+        raise ValueError('args_must_be_object')
+    parameters = _parameters(op)
+    if any(name not in parameters for name in args):
+        raise ValueError('unexpected_argument')
+    for name, parameter in parameters.items():
+        if name not in args:
+            if parameter.default is Parameter.empty:
+                raise ValueError('missing_argument')
+            continue
+        value = args[name]
+        if value is None and parameter.default is None:
+            continue
+        expected = parameter.annotation
+        valid = isinstance(value, (list, tuple)) if expected is list else type(value) is expected
+        if not valid:
+            raise ValueError('invalid_argument_type')
+        if name in ('ordered_story_ids', 'story_ids', 'evidence_ids', 'labels'):
+            if any(not isinstance(item, str) for item in value):
+                raise ValueError('invalid_array_item')
+
+
+def _jsonable(value):
+    if isinstance(value, dict):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, (Decimal, UUID)):
+        return str(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError('non_finite_number')
+    return value
+
+
+def dispatch_op(store: AgileStore, op: str, args: dict) -> dict:
+    """Dispatch a trusted action and return a JSON-compatible result envelope."""
+    _validate_args(op, args)
+    try:
+        result = getattr(store, op)(**args)
+    except IntegrityError:
+        raise ValueError('constraint_violation') from None
+    return {'schema_version': 1, 'ok': True, 'result': _jsonable(result)}
+
+
+def validate_tokens(tokens):
+    if not isinstance(tokens, dict):
+        raise ValueError('invalid_tokens')
+    credentials = []
+    for secret, entry in tokens.items():
+        if not isinstance(secret, str) or not secret.strip():
+            raise ValueError('invalid_tokens')
+        if isinstance(entry, str):
+            principal, scope = entry, None
+        elif isinstance(entry, dict) and set(entry) == {'principal', 'scope'}:
+            principal, scope = entry['principal'], entry['scope']
+            if not isinstance(scope, str) or scope not in SCOPE_OPS:
+                raise ValueError('invalid_tokens')
+        else:
+            raise ValueError('invalid_tokens')
+        if not isinstance(principal, str) or not principal.strip():
+            raise ValueError('invalid_tokens')
+        credentials.append((secret.encode('utf-8'), (principal, scope)))
+    return tuple(credentials)
+
+
+def match_token(candidate, credentials):
+    if not isinstance(candidate, str) or not candidate.strip():
+        raise PermissionError('invalid_token')
+    supplied, matched = candidate.encode('utf-8'), None
+    for secret, identity in credentials:
+        if compare_digest(supplied, secret):
+            matched = identity
+    if matched is None:
+        raise PermissionError('invalid_token')
+    return matched
+
+
+def resolve_identity(store, identity):
+    principal_id, scope = identity
+    if scope is None:
+        scope = store._principal_scope(principal_id)
+    return principal_id, scope
+
+
+def _enforce_scope(op, scope):
+    if not isinstance(op, str) or op not in OPERATIONS:
+        raise ValueError('unknown_operation')
+    if not isinstance(scope, str) or scope not in SCOPE_OPS or op not in SCOPE_OPS[scope]:
+        raise PermissionError('insufficient_scope')
+
+
+def _bind_identity(op, args, principal_id, scope='reader'):
+    if not isinstance(principal_id, str) or not principal_id.strip():
+        raise PermissionError('authenticated_principal_required')
+    fields = IDENTITY_FIELDS
+    if op in ('po_remember', 'po_recall') and scope not in ('human', 'admin'):
+        fields += ('po_principal_id',)
+    parameters = _parameters(op)
+    for name in fields:
+        if name in parameters:
+            if args.get(name) not in (None, principal_id):
+                raise PermissionError('principal_identity_mismatch')
+            args[name] = principal_id
+
+
+def dispatch_authenticated(store, op, args, *, principal_id, scope):
+    _enforce_scope(op, scope)
+    if not isinstance(args, dict):
+        raise ValueError('args_must_be_object')
+    bound = dict(args)
+    _bind_identity(op, bound, principal_id, scope)
+    return dispatch_op(store, op, bound)
+
+
+def _bind_address(host, port, allow_non_loopback, tokens):
+    addresses = getaddrinfo(host, port, type=SOCK_STREAM)
+    if not addresses:
+        raise ValueError('host_resolution_failed')
+    if any(not ip_address(address[4][0]).is_loopback for address in addresses):
+        if not allow_non_loopback or not tokens:
+            raise ValueError('non_loopback_requires_opt_in_and_tokens')
+    family, _, _, _, sockaddr = addresses[0]
+    return family, sockaddr
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate_json_key')
+        result[key] = value
+    return result
+
+
+def _reject_constant(value):
+    raise ValueError('non_finite_number')
+
+
+def _envelope(payload):
+    if not isinstance(payload, dict):
+        raise ValueError('envelope_must_be_object')
+    if set(payload) - {'schema_version', 'op', 'args', 'correlation_id'}:
+        raise ValueError('unexpected_envelope_field')
+    if type(payload.get('schema_version')) is not int or payload['schema_version'] != 1:
+        raise ValueError('unsupported_schema_version')
+    op, args = payload['op'], payload['args']
+    if not isinstance(op, str) or op not in OPERATIONS:
+        raise ValueError('unknown_operation')
+    if not isinstance(args, dict):
+        raise ValueError('args_must_be_object')
+    correlation = payload.get('correlation_id')
+    if correlation is not None and not isinstance(correlation, str):
+        raise ValueError('invalid_correlation_id')
+    args = dict(args)
+    if correlation is not None and 'correlation_id' in _parameters(op):
+        if args.get('correlation_id') not in (None, correlation):
+            raise ValueError('correlation_id_mismatch')
+        args['correlation_id'] = correlation
+    return op, args, correlation
+
+
+def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
+                  *, allow_non_loopback=False, allow_unauthenticated=False) -> ThreadingHTTPServer:
+    """Create an unstarted server with validated principal and scope mappings."""
+    if allow_unauthenticated and allow_non_loopback:
+        raise ValueError('unauthenticated_non_loopback_forbidden')
+    credentials = validate_tokens(tokens)
+    if not credentials and not allow_unauthenticated:
+        raise ValueError('tokens_required')
+    family, address = _bind_address(host, port, allow_non_loopback, credentials)
+
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 5.0
+        server_version = 'sov-agile'
+        sys_version = ''
+
+        def log_message(self, format, *args):
+            pass
+
+        def _send(self, status, payload):
+            data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Connection', 'close')
+            if status == 401:
+                self.send_header('WWW-Authenticate', 'Bearer')
+            self.end_headers()
+            self.close_connection = True
+            self.wfile.write(data)
+
+        def _authenticate(self):
+            self.principal_id, self.scope = None, 'reader'
+            if not credentials and allow_unauthenticated:
+                return True
+            headers = self.headers.get_all('Authorization', [])
+            scheme, separator, candidate = headers[0].partition(' ') if len(headers) == 1 else ('', '', '')
+            try:
+                identity = match_token(candidate, credentials)
+                if scheme.lower() != 'bearer' or not separator:
+                    raise PermissionError('invalid_token')
+                self.principal_id, self.scope = resolve_identity(store, identity)
+            except (PermissionError, ValueError, LookupError):
+                self._send(401, {'ok': False, 'error': 'unauthorized'})
+                return False
+            except Exception:
+                self._send(500, {'ok': False, 'error': 'internal_error'})
+                return False
+            return True
+
+        def _read_payload(self):
+            if self.headers.get_all('Transfer-Encoding'):
+                raise ValueError('transfer_encoding_not_supported')
+            lengths = self.headers.get_all('Content-Length', [])
+            if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit():
+                raise ValueError('invalid_content_length')
+            if len(lengths[0]) > 10 or int(lengths[0]) > MAX_BODY:
+                self._send(413, {'ok': False, 'error': 'body_too_large'})
+                return _PAYLOAD_REJECTED
+            size = int(lengths[0])
+            raw = self.rfile.read(size)
+            if len(raw) != size:
+                raise ValueError('incomplete_body')
+            return json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_object,
+                              parse_constant=_reject_constant)
+
+        def do_GET(self):
+            if self.path == '/health':
+                self._send(200, {'ok': True, 'service': 'sov-agile', 'version': __version__})
+                return
+            if not self._authenticate():
+                return
+            if self.path == '/v1/tools':
+                self._send(200, {'schema_version': 1, 'tools': tool_catalog()})
+            else:
+                self._send(404, {'ok': False, 'error': 'not_found'})
+
+        def do_POST(self):
+            correlation = None
+            try:
+                if not self._authenticate():
+                    return
+                if self.path != '/v1/rpc':
+                    self._send(404, {'ok': False, 'error': 'not_found'})
+                    return
+                payload = self._read_payload()
+                if payload is _PAYLOAD_REJECTED:
+                    return
+                op, args, correlation = _envelope(payload)
+                if self.principal_id is None:
+                    _enforce_scope(op, 'reader')
+                    if op == 'po_recall':
+                        raise PermissionError('authenticated_principal_required')
+                    result = dispatch_op(store, op, args)
+                else:
+                    result = dispatch_authenticated(store, op, args,
+                        principal_id=self.principal_id, scope=self.scope)
+                result['correlation_id'] = correlation
+                self._send(200, result)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+            except TimeoutError:
+                self._send(408, {'ok': False, 'error': 'request_timeout'})
+            except PermissionError:
+                self._send(403, {'ok': False, 'error': 'forbidden', 'correlation_id': correlation})
+            except (ValueError, KeyError):
+                self._send(400, {'ok': False, 'error': 'invalid_request', 'correlation_id': correlation})
+            except LookupError:
+                self._send(404, {'ok': False, 'error': 'not_found', 'correlation_id': correlation})
+            except Exception:
+                self._send(500, {'ok': False, 'error': 'internal_error', 'correlation_id': correlation})
+
+    class Server(ThreadingHTTPServer):
+        address_family = family
+        daemon_threads = True
+
+        def handle_error(self, request, client_address):
+            pass
+
+    return Server(address, Handler)
