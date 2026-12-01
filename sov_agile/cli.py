@@ -1,5 +1,6 @@
 """Command-line operations and an authenticated MCP stdio transport."""
 import argparse
+import http.client
 import json
 import os
 from pathlib import Path
@@ -7,14 +8,15 @@ import re
 import signal
 import sys
 from threading import Thread
+from urllib.parse import urlsplit
 
 from . import __version__, db, migrator, server
 from .store import AgileStore
 
-# Findings addressed: MCP authenticates a secret before DSN resolution and uses
-# the same scope enforcement and identity binding as HTTP RPC.
+# Findings addressed: MCP holds one token and proxies HTTP without resolving a DSN.
+# Principal provisioning is available only through the offline admin command.
 # Diagnostics expose sanitized exception types only.
-# Validation finding: tests and scrub_gate were not run in this read lane.
+# Validation finding: tests and static gates were not run in this read lane.
 # No files, credential stores, databases, or services were accessed or changed.
 DEFAULT_MIGRATIONS = Path(__file__).resolve().parent.parent / 'migrations'
 if (Path(__file__).resolve().parent / 'migrations').is_dir():
@@ -45,7 +47,26 @@ def _error(identifier, code, message):
             'error': {'code': code, 'message': message}}
 
 
-def handle_mcp_message(store, message, *, principal_id=None, scope=None) -> dict | None:
+def _http_request(url, token, method, path, payload=None):
+    connection_type = (http.client.HTTPSConnection if url.scheme == 'https'
+                       else http.client.HTTPConnection)
+    conn = connection_type(url.hostname, url.port, timeout=10)
+    try:
+        headers = {'Authorization': 'Bearer' + ' ' + token}
+        data = None
+        if payload is not None:
+            headers['Content-Type'] = 'application/json'
+            data = json.dumps(payload, allow_nan=False).encode('utf-8')
+        conn.request(method, url.path.rstrip('/') + path, body=data, headers=headers)
+        response = conn.getresponse()
+        raw = response.read()
+        body = _load_json(raw.decode('utf-8')) if response.status == 200 else None
+        return response.status, body
+    finally:
+        conn.close()
+
+
+def handle_mcp_message(url, message, *, token) -> dict | None:
     if not isinstance(message, dict):
         return _error(None, -32600, 'Invalid Request')
     identifier = message.get('id')
@@ -60,39 +81,35 @@ def handle_mcp_message(store, message, *, principal_id=None, scope=None) -> dict
     if notification:
         return None
     try:
-        if not isinstance(principal_id, str) or not principal_id.strip():
-            raise PermissionError('principal_required')
-        if not isinstance(scope, str) or scope not in server.SCOPE_OPS:
-            raise PermissionError('scope_required')
         if method == 'initialize':
             result = {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}},
                       'serverInfo': {'name': 'sov-agile', 'version': __version__}}
         elif method == 'ping':
             result = {}
         elif method == 'tools/list':
-            result = {'tools': server.tool_catalog()}
+            status, body = _http_request(url, token, 'GET', '/v1/tools')
+            if status != 200:
+                return _error(identifier, -32001,
+                              'Unauthorized' if status == 401 else 'Forbidden')
+            result = {'tools': body['tools']}
         elif method == 'tools/call':
             op, args = params.get('name'), params.get('arguments', {})
             if not isinstance(op, str) or not isinstance(args, dict):
                 return _error(identifier, -32602, 'Invalid params')
-            if op not in server.OPERATIONS:
-                return _error(identifier, -32602, 'Unknown tool')
-            try:
-                payload = server.dispatch_authenticated(store, op, args,
-                    principal_id=principal_id, scope=scope)
+            status, body = _http_request(url, token, 'POST', '/v1/rpc',
+                                        {'schema_version': 1, 'op': op, 'args': args})
+            if status == 200:
                 result = {'content': [{'type': 'text', 'text': json.dumps(
-                    payload, allow_nan=False)}], 'isError': False}
-            except (PermissionError, ValueError, LookupError) as exc:
-                _diagnostic('tool_call_failed', exc)
-                reason = ('forbidden' if isinstance(exc, PermissionError) else
-                          'invalid_request' if isinstance(exc, ValueError) else 'not_found')
+                    body, allow_nan=False)}], 'isError': False}
+            elif status in (400, 401, 403, 404):
+                reason = {400: 'invalid_request', 401: 'forbidden',
+                          403: 'forbidden', 404: 'not_found'}[status]
                 result = {'content': [{'type': 'text', 'text': reason}], 'isError': True}
+            else:
+                return _error(identifier, -32603, 'Internal error')
         else:
             return _error(identifier, -32601, 'Method not found')
         return {'jsonrpc': '2.0', 'id': identifier, 'result': result}
-    except PermissionError as exc:
-        _diagnostic('mcp_authentication_failed', exc)
-        return _error(identifier, -32001, 'Forbidden')
     except Exception as exc:
         _diagnostic('mcp_request_failed', exc)
         return _error(identifier, -32603, 'Internal error')
@@ -139,11 +156,7 @@ def _silence_stdout():
             sink.close()
 
 
-def _stdio(store, principal_id, scope):
-    if not isinstance(principal_id, str) or not principal_id.strip():
-        raise ValueError('principal_required')
-    if not isinstance(scope, str) or scope not in server.SCOPE_OPS:
-        raise ValueError('scope_required')
+def _stdio(url, token):
     previous = {}
 
     def stop(signum, frame):
@@ -159,8 +172,7 @@ def _stdio(store, principal_id, scope):
                 _diagnostic('mcp_parse_failed', exc)
                 response = _error(None, -32700, 'Parse error')
             else:
-                response = handle_mcp_message(store, message,
-                                              principal_id=principal_id, scope=scope)
+                response = handle_mcp_message(url, message, token=token)
             if response is not None:
                 try:
                     _emit(response)
@@ -256,7 +268,7 @@ def _serve(options, dsn):
 def main(argv=None):
     parser = _ArgumentParser(prog='sov-agile')
     commands = parser.add_subparsers(dest='command', required=True)
-    for name in ('migrate', 'doctor', 'serve', 'mcp'):
+    for name in ('migrate', 'doctor', 'serve', 'admin-upsert-principal'):
         command = commands.add_parser(name)
         command.add_argument('--dsn', help='Defaults to db.dsn_from_env()')
         command.add_argument('--migrations-dir', default=str(DEFAULT_MIGRATIONS))
@@ -265,15 +277,34 @@ def main(argv=None):
             command.add_argument('--port', type=int, default=8772)
             command.add_argument('--tokens-env', default='SOV_AGILE_TOKENS')
             command.add_argument('--allow-non-loopback', action='store_true')
-        elif name == 'mcp':
-            command.add_argument('--token-env', default='SOV_AGILE_MCP_TOKEN')
-            command.add_argument('--tokens-env', default='SOV_AGILE_TOKENS')
+        elif name == 'admin-upsert-principal':
+            command.add_argument('--id', required=True)
+            command.add_argument('--kind', required=True,
+                                 choices=('human', 'po', 'agent', 'service'))
+            command.add_argument('--display-name', required=True)
+            command.add_argument('--model-family', default=None)
+            command.add_argument('--charter-commit-sha', default=None)
+            command.add_argument('--verify-key-ref', default=None)
+            command.add_argument('--inactive', action='store_true')
+    command = commands.add_parser('mcp')
+    command.add_argument('--url', default=os.environ.get('SOV_AGILE_URL'))
+    command.add_argument('--token-env', default='SOV_AGILE_MCP_TOKEN')
     options = parser.parse_args(argv)
     try:
-        identity = None
         if options.command == 'mcp':
-            _, credentials = _load_tokens(options.tokens_env)
-            identity = server.match_token(os.environ.get(options.token_env), credentials)
+            if not isinstance(options.url, str) or not options.url.strip():
+                raise ValueError('url_required')
+            url = urlsplit(options.url)
+            if (url.scheme not in ('http', 'https') or not url.hostname
+                    or url.username is not None or url.password is not None
+                    or url.query or url.fragment):
+                raise ValueError('invalid_url')
+            if url.port is not None and not 1 <= url.port <= 65535:
+                raise ValueError('invalid_url_port')
+            token = os.environ.get(options.token_env)
+            if not isinstance(token, str) or not token.strip():
+                raise ValueError('token_required')
+            return _stdio(url, token)
         dsn = options.dsn if options.dsn is not None else db.dsn_from_env()
         if options.command == 'doctor':
             return _doctor(dsn, options.migrations_dir)
@@ -288,9 +319,13 @@ def main(argv=None):
             return 2
         if options.command == 'serve':
             return _serve(options, dsn)
-        store = AgileStore(dsn)
-        principal_id, scope = server.resolve_identity(store, identity)
-        return _stdio(store, principal_id, scope)
+        result = AgileStore(dsn).upsert_principal(
+            options.id, options.kind, options.display_name,
+            model_family=options.model_family,
+            charter_commit_sha=options.charter_commit_sha,
+            verify_key_ref=options.verify_key_ref, active=not options.inactive)
+        _emit(server._jsonable(result))
+        return 0
     except Exception as exc:
         _diagnostic('command_failed', exc, command=options.command)
         return 2 if options.command in ('serve', 'mcp') else 1
