@@ -11,8 +11,10 @@ from .db import connect, sha256_canonical, transaction
 
 # Findings addressed: authoritative approval hashes, human acceptance, privacy,
 # sprint verbs, story updates, and serialized delivery retries.
+# P0 #2: acceptance binds manifests, verification requires a matching cross-family
+# review and verified delivery, and done stories reject edits/evidence/deliveries.
 # Schema finding: stories.current_version supplies the canonical 'version' field.
-# Validation finding: database tests and scrub_gate were not run in this read lane.
+# Validation: database tests, test_gate, semgrep, and warning checks were not run.
 _INVALIDATED = object()
 STORY_TRANSITIONS = {
     'backlog': {'ready', 'in_progress', 'blocked', 'cancelled'},
@@ -139,6 +141,16 @@ class AgileStore:
                        'program_code': row['program_code'], 'vision_id': row['vision_id'],
                        'title': row['title'], 'body': row['body'],
                        'version': row['current_version']}
+            content['deliveries'] = self._all('''SELECT id, repo, commit_sha,
+                environment, status, evidence_ids FROM deliveries
+                WHERE story_id = %s ORDER BY created_at, id''', (artifact_id,))
+            content['evidence'] = self._all('''SELECT id, kind, passed, story_version,
+                environment, exit_code, artifact_sha256, summary FROM evidence
+                WHERE story_id = %s ORDER BY created_at, id''', (artifact_id,))
+            content['reviews'] = self._all('''SELECT id, target_sha, merge_sha,
+                status, author_family, reviewer_id FROM review_requests
+                WHERE story_id = %s AND status IN ('approved', 'merged')
+                ORDER BY created_at, id''', (artifact_id,))
         else:
             content = {'kind': artifact_kind,
                        **{key: row[key] for key in ARTIFACT_FIELDS[artifact_kind]}}
@@ -258,7 +270,9 @@ class AgileStore:
             raise ValueError('invalid_labels')
         if labels is not None:
             changes['labels'] = list(labels)
-        self._get('stories', story_id)
+        story = self._get('stories', story_id)
+        if story['status'] == 'done':
+            raise PermissionError('done_story_immutable')
         assignments = [sql.SQL('{} = %s').format(sql.Identifier(key)) for key in changes]
         assignments.extend((sql.SQL('current_version = current_version + 1'),
                             sql.SQL('updated_at = now()')))
@@ -275,6 +289,21 @@ class AgileStore:
         old = self._get('stories', story_id)
         if not isinstance(new_status, str) or new_status not in STORY_TRANSITIONS.get(old['status'], set()):
             raise ValueError('invalid_story_transition')
+        if new_status == 'verified':
+            reviews = self._all('''SELECT r.id FROM review_requests AS r
+                JOIN principals AS p ON p.id = r.reviewer_id
+                JOIN deliveries AS d ON d.story_id = r.story_id
+                WHERE r.story_id = %s
+                  AND r.status IN ('approved', 'merged')
+                  AND p.active = TRUE
+                  AND p.model_family IS NOT NULL
+                  AND p.model_family <> r.author_family
+                  AND d.status = 'verified'
+                  AND (d.commit_sha = r.target_sha OR
+                       (r.merge_sha IS NOT NULL AND d.commit_sha = r.merge_sha))
+                LIMIT 1 FOR SHARE OF r, p, d''', (story_id,))
+            if not reviews:
+                raise PermissionError('approved_review_and_delivery_required')
         if new_status == 'done':
             digest = self._artifact_content_sha256('story', story_id)
             approvals = self._all('''SELECT a.id FROM approvals AS a
@@ -375,6 +404,8 @@ class AgileStore:
                         artifact_sha256: str = None, details: dict = None,
                         recorded_by: str = None, correlation_id: str = None) -> dict:
         story = self._get('stories', story_id)
+        if story['status'] == 'done':
+            raise PermissionError('done_story_immutable')
         version = story['current_version'] if story_version is None else story_version
         if type(passed) is not bool or type(version) is not int or not 1 <= version <= story['current_version']:
             raise ValueError('invalid_evidence')
@@ -391,6 +422,8 @@ class AgileStore:
                         correlation_id: str = None, delivered_by: str = None) -> dict:
         # Locking the story serializes retries across store instances and processes.
         story = self._get('stories', story_id)
+        if story['status'] == 'done':
+            raise PermissionError('done_story_immutable')
         existing = self._all('''SELECT * FROM deliveries WHERE story_id = %s
             AND repo = %s AND commit_sha = %s AND environment = %s FOR UPDATE''',
             (story_id, repo, commit_sha, environment))
