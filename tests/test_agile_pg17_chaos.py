@@ -11,20 +11,8 @@ import uuid
 import psycopg
 from psycopg.rows import dict_row
 
-from sov_agile.store import AgileStore
-
-try:
-    from sov_agile.store import STORY_TRANSITIONS
-except Exception:
-    STORY_TRANSITIONS = {
-        'backlog': {'ready', 'in_progress', 'blocked', 'cancelled'},
-        'ready': {'backlog', 'in_progress', 'blocked', 'cancelled'},
-        'in_progress': {'ready', 'in_review', 'blocked', 'cancelled'},
-        'in_review': {'in_progress', 'verified', 'blocked', 'cancelled'},
-        'verified': {'done', 'in_progress', 'blocked'},
-        'blocked': {'backlog', 'ready', 'in_progress', 'in_review', 'cancelled'},
-        'done': set(), 'cancelled': {'backlog'},
-    }
+from sov_agile import server
+from sov_agile.store import AgileStore, STORY_TRANSITIONS
 
 DSN = os.environ.get('SOV_AGILE_TEST_DSN')
 RUNTIME_DSN = os.environ.get('SOV_AGILE_RUNTIME_DSN')
@@ -112,7 +100,7 @@ def _first(store, names, pool):
 
 
 def _cols(conn, table):
-    rows = conn.execute('SELECT column_name FROM information_schema.columns WHERE table_schema=%s AND table_name=%s', ('public', table)).fetchall() if False else conn.execute("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=%s", (table,)).fetchall()
+    rows = conn.execute("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=%s", (table,)).fetchall()
     return {r['column_name'] for r in rows}
 
 
@@ -129,11 +117,8 @@ class TestAgilePg17Chaos(unittest.TestCase):
         store.upsert_principal('tester', 'human', 'Tester')
         vision = _invoke(store.create_vision, pool)
         pool['vision_id'] = _rid(vision)
-        try:
-            mvp = _invoke(store.create_mvp, pool)
-            pool['mvp_id'] = _rid(mvp)
-        except Exception:
-            pool['mvp_id'] = pool['vision_id']
+        mvp = store.create_mvp(pool['program_code'], pool['vision_id'], pool['title'])
+        pool['mvp_id'] = _rid(mvp)
         return pool
 
     def _story(self, store, pool, title):
@@ -166,7 +151,8 @@ class TestAgilePg17Chaos(unittest.TestCase):
                 AgileStore(DSN).claim_review(review_id, reviewer_id)
                 with lock:
                     outcomes.append(('ok', reviewer_id, None))
-            except Exception as exc:
+            except (ValueError, PermissionError, psycopg.Error) as exc:
+                self.assertIsInstance(exc, (ValueError, PermissionError, psycopg.Error))
                 with lock:
                     outcomes.append(('fail', reviewer_id, exc))
         threads = [threading.Thread(target=worker, args=(r,)) for r in reviewers]
@@ -204,7 +190,8 @@ class TestAgilePg17Chaos(unittest.TestCase):
                 s = AgileStore(DSN)
                 _first(s, ['transition_story', 'change_story_status', 'move_story', 'update_story_status', 'set_story_status'], dict(pool, story_id=sid, id=sid, to_status='ready', actor_id='tester'))
                 rank_all(s)
-            except Exception as exc:
+            except (ValueError, PermissionError, psycopg.Error, AssertionError) as exc:
+                self.assertIsNotNone(exc)
                 errors.append(exc)
         threads = [threading.Thread(target=worker, args=(i, sid)) for i, sid in enumerate(ids)]
         for t in threads:
@@ -280,58 +267,38 @@ class TestAgilePg17Chaos(unittest.TestCase):
         factory_secret = _uid('factory-secret')
         po_secret = _uid('po-secret')
         tokens_map = {factory_secret: {'principal': agent_id, 'scope': 'factory'}, po_secret: {'principal': po_id, 'scope': 'po'}}
-        base_env = {k: v for k, v in os.environ.items() if k not in ('SOV_AGILE_MCP_TOKEN', 'SOV_AGILE_TOKENS', 'SOV_AGILE_MCP_PRINCIPAL')}
-        denied = subprocess.run([sys.executable, '-m', 'sov_agile', 'mcp', '--dsn', DSN], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, env=dict(base_env))
-        self.assertNotEqual(denied.returncode, 0, (denied.stdout or '') + (denied.stderr or ''))
-        tokens_only_env = dict(base_env)
-        tokens_only_env['SOV_AGILE_TOKENS'] = json.dumps(tokens_map)
-        denied2 = subprocess.run([sys.executable, '-m', 'sov_agile', 'mcp', '--dsn', DSN], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, env=tokens_only_env)
-        self.assertNotEqual(denied2.returncode, 0, (denied2.stdout or '') + (denied2.stderr or ''))
+        httpd = server.create_server(AgileStore(DSN), tokens_map, host='127.0.0.1', port=0)
+        self.addCleanup(httpd.server_close)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(httpd.shutdown)
+        base_url = f'http://127.0.0.1:{httpd.server_address[1]}'
+        base_env = {k: os.environ[k] for k in ('PATH', 'HOME', 'PYTHONPATH', 'SYSTEMROOT') if k in os.environ}
+        denied = subprocess.run([sys.executable, '-m', 'sov_agile', 'mcp', '--url', base_url], input='', capture_output=True, text=True, timeout=15, env=base_env)
+        self.assertEqual(denied.returncode, 2, denied.stderr)
+        child_env = dict(base_env, SOV_AGILE_MCP_TOKEN=factory_secret)
+        denied2 = subprocess.run([sys.executable, '-m', 'sov_agile', 'mcp', '--url', base_url, '--dsn', 'forbidden'], input='', capture_output=True, text=True, timeout=15, env=child_env)
+        self.assertEqual(denied2.returncode, 2, denied2.stderr)
+        self.assertIn('unrecognized arguments: --dsn', denied2.stderr)
         def session(secret, calls):
-            env = dict(base_env)
-            env['SOV_AGILE_TOKENS'] = json.dumps(tokens_map)
-            env['SOV_AGILE_MCP_TOKEN'] = secret
-            proc = subprocess.Popen([sys.executable, '-m', 'sov_agile', 'mcp', '--dsn', DSN], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-            seq = [0]
-            responses = []
-            stderr_text = ''
-            code = None
-            timed_out = False
-            try:
-                for method, params in calls:
-                    seq[0] += 1
-                    req = {'jsonrpc': '2.0', 'id': seq[0], 'method': method, 'params': params or {}}
-                    proc.stdin.write(json.dumps(req) + '\n')
-                    proc.stdin.flush()
-                    line = proc.stdout.readline()
-                    self.assertTrue(line, f'no response to {method}')
-                    responses.append(json.loads(line))
-            finally:
+            env = dict(base_env, SOV_AGILE_MCP_TOKEN=secret)
+            requests = [{'jsonrpc': '2.0', 'id': index, 'method': method,
+                         'params': params or {}}
+                        for index, (method, params) in enumerate(calls, 1)]
+            payload = '\n'.join(json.dumps(req) for req in requests) + '\n'
+            with subprocess.Popen([sys.executable, '-m', 'sov_agile', 'mcp', '--url', base_url], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) as proc:
                 try:
-                    proc.stdin.close()
-                except Exception:
-                    pass
-                try:
-                    code = proc.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    proc.kill()
-                    try:
-                        code = proc.wait(timeout=5)
-                    except Exception:
-                        code = None
-                try:
-                    stderr_text = proc.stderr.read() if proc.stderr else ''
+                    out, err = proc.communicate(input=payload, timeout=15)
                 finally:
-                    for stream in (proc.stdout, proc.stderr):
-                        try:
-                            if stream is not None:
-                                stream.close()
-                        except Exception:
-                            pass
-            if timed_out:
-                self.fail('mcp server did not exit on stdin EOF')
-            self.assertEqual(code, 0, stderr_text)
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0, err)
+            responses = [json.loads(line) for line in out.splitlines() if line.strip()]
+            self.assertEqual(len(responses), len(requests))
+            self.assertEqual([response['id'] for response in responses],
+                             [request['id'] for request in requests])
             return responses
         forged_args = {'program_code': program_code, 'artifact_kind': 'story', 'artifact_id': story_id, 'target_sha256': real_sha, 'outcome': 'approved', 'verbatim_quote': 'forged', 'signer_id': agent_id}
         factory_responses = session(factory_secret, [('initialize', {'protocolVersion': '2024-11-05', 'capabilities': {}, 'clientInfo': {'name': 'test', 'version': '0'}}), ('tools/list', {}), ('tools/call', {'name': 'list_programs', 'arguments': {}}), ('tools/call', {'name': 'sign_approval', 'arguments': forged_args})])
@@ -343,6 +310,7 @@ class TestAgilePg17Chaos(unittest.TestCase):
         tools = listed.get('result', {}).get('tools', [])
         names = {t.get('name') for t in tools}
         self.assertGreaterEqual(len(tools), 18, names)
+        self.assertNotIn('upsert_principal', names)
         for required in ('create_story', 'sign_approval', 'po_remember', 'po_recall'):
             self.assertIn(required, names)
         called = factory_responses[2]

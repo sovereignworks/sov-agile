@@ -21,7 +21,7 @@ from .store import AgileStore
 MAX_BODY = 2 * 1024 * 1024
 _PAYLOAD_REJECTED = object()
 OPERATIONS = (
-    'upsert_principal', 'upsert_program', 'list_programs',
+    'upsert_program', 'list_programs',
     'create_vision', 'revise_vision', 'list_visions', 'create_mvp', 'list_mvps',
     'create_story', 'update_story', 'transition_story', 'rank_stories',
     'story_history', 'query_backlog', 'plan_sprint', 'list_sprints',
@@ -48,7 +48,13 @@ SCOPE_OPS = {
         'propose_feedback_story', 'po_remember', 'po_recall',
     )),
     'human': frozenset(OPERATIONS),
-    'admin': frozenset(OPERATIONS),
+    'admin': frozenset(OPERATIONS) - {'sign_approval'},
+}
+ALLOWED_SCOPES_BY_KIND = {
+    'human': frozenset(('human', 'admin', 'po', 'factory', 'reader')),
+    'service': frozenset(('admin', 'factory', 'reader')),
+    'po': frozenset(('po', 'reader')),
+    'agent': frozenset(('factory', 'reader')),
 }
 IDENTITY_FIELDS = (
     'authored_by', 'actor_id', 'recorded_by', 'delivered_by',
@@ -165,8 +171,12 @@ def match_token(candidate, credentials):
 
 def resolve_identity(store, identity):
     principal_id, scope = identity
+    kind = store._principal_kind(principal_id)
     if scope is None:
-        scope = store._principal_scope(principal_id)
+        scope = {'human': 'human', 'po': 'po', 'agent': 'factory',
+                 'service': 'factory'}.get(kind, 'reader')
+    elif scope not in ALLOWED_SCOPES_BY_KIND.get(kind, frozenset(('reader',))):
+        raise PermissionError('scope_kind_mismatch')
     return principal_id, scope
 
 
@@ -192,6 +202,8 @@ def _bind_identity(op, args, principal_id, scope='reader'):
 
 
 def dispatch_authenticated(store, op, args, *, principal_id, scope):
+    if op == 'sign_approval' and scope != 'human':
+        raise PermissionError('human_scope_required')
     _enforce_scope(op, scope)
     if not isinstance(args, dict):
         raise ValueError('args_must_be_object')
