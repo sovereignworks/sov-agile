@@ -98,7 +98,7 @@ class TestP02AcceptanceAttack(unittest.TestCase):
 
     def _deliver(self, sid, commit, summary="unit pass"):
         ev = self._ok(self.author_tok, "record_evidence", story_id=sid, kind="test", passed=True, summary=summary, exit_code=0, artifact_sha256="1" * 64)
-        self._ok(self.author_tok, "record_delivery", story_id=sid, repo="sovereignworks/demo", commit_sha=commit, environment="test", status="verified", evidence_ids=[ev["id"]])
+        self._ok(self.author_tok, "record_delivery", story_id=sid, repo="sovereignworks/demo", commit_sha=commit, environment="uat", status="verified", evidence_ids=[ev["id"]])
         return ev["id"]
 
     def _review(self, sid, sha, verdict):
@@ -119,7 +119,7 @@ class TestP02AcceptanceAttack(unittest.TestCase):
     def test_acceptance_hash_binds_delivered_code_and_evidence_blocks_bait_and_switch(self):
         program, sid = self._seed()
         ev_id = self._ok(self.author_tok, "record_evidence", story_id=sid, kind="test", passed=True, summary="unit pass", exit_code=0, artifact_sha256="1" * 64)["id"]
-        self._ok(self.author_tok, "record_delivery", story_id=sid, repo="sovereignworks/demo", commit_sha="a" * 40, environment="test", status="verified", evidence_ids=[ev_id])
+        self._ok(self.author_tok, "record_delivery", story_id=sid, repo="sovereignworks/demo", commit_sha="a" * 40, environment="uat", status="verified", evidence_ids=[ev_id])
         self._review(sid, "a" * 40, "approved")
         status, payload = self._move(self.author_tok, sid, "verified")
         self.assertEqual(200, status, payload)
@@ -127,7 +127,7 @@ class TestP02AcceptanceAttack(unittest.TestCase):
         status, payload = self._approve(program, sid, sha_before, "I accept commit aaaa")
         self.assertEqual(200, status, payload)
         ev2_id = self._ok(self.author_tok, "record_evidence", story_id=sid, kind="test", passed=True, summary="sneaky evidence", exit_code=0, artifact_sha256="1" * 64)["id"]
-        status, payload = self._rpc(self.author_tok, "record_delivery", story_id=sid, repo="sovereignworks/demo", commit_sha="b" * 40, environment="test", status="verified", evidence_ids=[ev2_id])
+        status, payload = self._rpc(self.author_tok, "record_delivery", story_id=sid, repo="sovereignworks/demo", commit_sha="b" * 40, environment="uat", status="verified", evidence_ids=[ev2_id])
         self.assertEqual(200, status, payload)
         sha_after = self._sha(sid)
         self.assertNotEqual(sha_before, sha_after)
@@ -180,7 +180,7 @@ class TestP02AcceptanceAttack(unittest.TestCase):
         self.assertEqual(before, after)
         status, payload = self._rpc(self.author_tok, "record_evidence", story_id=sid, kind="test", passed=True, summary="late evidence", exit_code=0, artifact_sha256="2" * 64)
         self.assertEqual(403, status, payload)
-        status, payload = self._rpc(self.author_tok, "record_delivery", story_id=sid, repo="sovereignworks/demo", commit_sha="f" * 40, environment="test", status="verified", evidence_ids=[ev_id])
+        status, payload = self._rpc(self.author_tok, "record_delivery", story_id=sid, repo="sovereignworks/demo", commit_sha="f" * 40, environment="uat", status="verified", evidence_ids=[ev_id])
         self.assertEqual(403, status, payload)
         counts_after = self._db("SELECT (SELECT COUNT(*) FROM evidence WHERE story_id = %s), (SELECT COUNT(*) FROM deliveries WHERE story_id = %s)", (sid, sid))
         self.assertEqual(counts_before, counts_after)

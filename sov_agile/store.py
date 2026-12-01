@@ -148,7 +148,7 @@ class AgileStore:
                 environment, exit_code, artifact_sha256, summary FROM evidence
                 WHERE story_id = %s ORDER BY created_at, id''', (artifact_id,))
             content['reviews'] = self._all('''SELECT id, target_sha, merge_sha,
-                status, author_family, reviewer_id FROM review_requests
+                status, author_family, claimed_by, verdict_family FROM review_requests
                 WHERE story_id = %s AND status IN ('approved', 'merged')
                 ORDER BY created_at, id''', (artifact_id,))
         else:
@@ -291,7 +291,7 @@ class AgileStore:
             raise ValueError('invalid_story_transition')
         if new_status == 'verified':
             reviews = self._all('''SELECT r.id FROM review_requests AS r
-                JOIN principals AS p ON p.id = r.reviewer_id
+                JOIN principals AS p ON p.id = r.claimed_by
                 JOIN deliveries AS d ON d.story_id = r.story_id
                 WHERE r.story_id = %s
                   AND r.status IN ('approved', 'merged')
