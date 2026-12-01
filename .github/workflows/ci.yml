@@ -57,7 +57,7 @@ jobs:
           SOV_AGILE_RUNTIME_DSN: postgresql://sov_agile_runtime:runtimepass@127.0.0.1:5432/sov_agile_test
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          python3 -m pip install --no-deps "git+https://github.com/sovereignworks/sov-qa.git@fa5ff74e4b31bc5795bf8ec533249abb813fb6bb"
+          python3 -m pip install --no-deps "git+https://github.com/sovereignworks/sov-qa.git@b08c278af8a73cb42a421b8cb1bd39338f3da8ab"
           CHANGED=$(git diff --name-only "$BASE_SHA"...HEAD -- 'tests/*.py')
           if [ -n "$CHANGED" ]; then
             for f in $CHANGED; do python3 -W error -m sov_qa.test_gate "$f"; done
