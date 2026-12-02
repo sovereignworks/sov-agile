@@ -195,7 +195,7 @@ class TestAgilePg17Parity(unittest.TestCase):
                                      status='verified', evidence_ids=[evidence['id']],
                                      delivered_by='codex-1')
         self.assertEqual(delivery['status'], 'verified')
-        review = s.request_review(story['id'], commit_sha, 'openai')
+        review = s.request_review(story['id'], commit_sha, author_id='codex-1')
         s.claim_review(review['id'], 'muse-1')
         verdict = s.record_review_verdict(review['id'], 'muse-1', 'approved', 'looks good')
         self.assertEqual(verdict['status'], 'approved')
@@ -248,7 +248,7 @@ class TestAgilePg17Parity(unittest.TestCase):
 
     def _approved_review(self, story_id, target='sha-target-1'):
         s = self.store
-        review = s.request_review(story_id, target, 'openai')
+        review = s.request_review(story_id, target, author_id='codex-1')
         with self.assertRaises(PermissionError):
             s.claim_review(review['id'], 'rev-openai')
         claimed = s.claim_review(review['id'], 'rev-meta')
@@ -261,9 +261,9 @@ class TestAgilePg17Parity(unittest.TestCase):
         _, _, story = self._hierarchy()
         stale = self._approved_review(story['id'], 'sha-target-1')
         with self.assertRaises(ValueError):
-            self.store.record_review_merge(stale['id'], 'merge-sha', current_target_sha='sha-changed')
+            self.store.record_review_merge(stale['id'], 'merge-sha', current_target_sha='sha-changed', actor_id='mark')
         fresh = self._approved_review(story['id'], 'sha-target-1')
-        merged = self.store.record_review_merge(fresh['id'], 'merge-sha', current_target_sha='sha-target-1')
+        merged = self.store.record_review_merge(fresh['id'], 'merge-sha', current_target_sha='sha-target-1', actor_id='mark')
         self.assertEqual(merged['status'], 'merged')
         self.assertEqual(merged['merge_sha'], 'merge-sha')
 

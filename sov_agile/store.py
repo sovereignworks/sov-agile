@@ -13,6 +13,8 @@ from .db import connect, sha256_canonical, transaction
 # sprint verbs, story updates, and serialized delivery retries.
 # P0 #2: acceptance binds manifests, verification requires a matching cross-family
 # review and verified delivery, and done stories reject edits/evidence/deliveries.
+# P0 #3: derive review authorship from the bound principal, check delivery family,
+# require an active merge actor, and commit invalidation on target SHA mismatch.
 # Schema finding: stories.current_version supplies the canonical 'version' field.
 # Validation: database tests, test_gate, semgrep, and warning checks were not run.
 _INVALIDATED = object()
@@ -58,7 +60,7 @@ def atomic(method):
                 if owned:
                     conn.close()
             if result is _INVALIDATED:
-                raise ValueError('target_sha_changed')
+                raise ValueError('review_target_sha_mismatch')
             return result
     return wrapped
 
@@ -483,9 +485,25 @@ class AgileStore:
             verbatim_quote=verbatim_quote, signer_id=signer_id, signature=signature)
 
     @atomic
-    def request_review(self, story_id: str, target_sha: str, author_family: str, *,
+    def request_review(self, story_id: str, target_sha: str, *,
+                       author_id: str = None,
                        required_reviewer_family: str = None) -> dict:
-        if not author_family or required_reviewer_family == author_family:
+        if not isinstance(target_sha, str) or not target_sha.strip():
+            raise ValueError('target_sha_required')
+        authors = self._all(
+            'SELECT kind, model_family, active FROM principals WHERE id = %s FOR SHARE',
+            (author_id,))
+        if not authors or authors[0]['active'] is not True or not authors[0]['model_family']:
+            raise PermissionError('active_author_family_required')
+        author = authors[0]
+        author_family = author['model_family']
+        deliveries = self._all('''SELECT p.model_family FROM deliveries AS d
+            JOIN principals AS p ON p.id = d.delivered_by
+            WHERE d.story_id = %s AND d.commit_sha = %s
+              AND p.model_family IS NOT NULL''', (story_id, target_sha))
+        if any(row['model_family'] != author_family for row in deliveries):
+            raise PermissionError('delivery_author_family_mismatch')
+        if required_reviewer_family == author_family:
             raise ValueError('invalid_reviewer_family')
         return self._insert('review_requests', story_id=story_id, target_sha=target_sha,
             author_family=author_family, required_reviewer_family=required_reviewer_family)
@@ -533,9 +551,22 @@ class AgileStore:
         return rows[0]
 
     @atomic
-    def record_review_merge(self, review_id: str, merge_sha: str, *, current_target_sha: str = None) -> dict:
+    def record_review_merge(self, review_id: str, merge_sha: str, *,
+                            current_target_sha: str, actor_id: str = None) -> dict:
+        if not isinstance(current_target_sha, str) or not current_target_sha.strip():
+            raise ValueError('current_target_sha_required')
+        if not isinstance(merge_sha, str) or not merge_sha.strip():
+            raise ValueError('merge_sha_required')
+        actors = self._all(
+            'SELECT kind, model_family, active FROM principals WHERE id = %s FOR SHARE',
+            (actor_id,))
+        if not actors or actors[0]['active'] is not True:
+            raise PermissionError('active_actor_required')
+        actor = actors[0]
         review = self._get('review_requests', review_id)
-        if current_target_sha is not None and current_target_sha != review['target_sha']:
+        if actor['kind'] == 'agent' and actor['model_family'] == review['author_family']:
+            raise PermissionError('same_family_merge_forbidden')
+        if current_target_sha != review['target_sha']:
             self._cur.execute("UPDATE review_requests SET status = 'invalidated', claim_expires_at = NULL, updated_at = now() WHERE id = %s", (review_id,))
             return _INVALIDATED
         if review['status'] != 'approved':

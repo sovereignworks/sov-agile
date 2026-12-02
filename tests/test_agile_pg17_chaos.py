@@ -139,7 +139,7 @@ class TestAgilePg17Chaos(unittest.TestCase):
         reviewers = [_uid(f'rev{i}') for i in range(5)]
         for rid in reviewers:
             self._principal(store, rid, 'meta')
-        rpool = dict(pool, story_id=_rid(story), target_id=_rid(story), target_type='story', author_family='openai', author_id=author, requested_by=author, title='Review race', body='please review')
+        rpool = dict(pool, story_id=_rid(story), target_id=_rid(story), target_type='story', target_sha='a' * 40, author_id=author, requested_by=author, title='Review race', body='please review')
         review = _first(store, ['create_review_request', 'request_review', 'create_review', 'open_review_request'], rpool)
         review_id = _rid(review)
         barrier = threading.Barrier(5)

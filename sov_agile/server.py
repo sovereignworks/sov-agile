@@ -57,7 +57,7 @@ ALLOWED_SCOPES_BY_KIND = {
 }
 IDENTITY_FIELDS = (
     'authored_by', 'actor_id', 'recorded_by', 'delivered_by',
-    'decided_by', 'signer_id', 'reviewer_id',
+    'decided_by', 'signer_id', 'reviewer_id', 'author_id',
 )
 JSON_TYPES = {str: 'string', bool: 'boolean', int: 'integer', dict: 'object', list: 'array'}
 
