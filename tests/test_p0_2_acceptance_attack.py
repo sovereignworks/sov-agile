@@ -102,7 +102,7 @@ class TestP02AcceptanceAttack(unittest.TestCase):
         return ev["id"]
 
     def _review(self, sid, sha, verdict):
-        req = self._ok(self.author_tok, "request_review", story_id=sid, target_sha=sha, author_family="openai")
+        req = self._ok(self.author_tok, "request_review", story_id=sid, target_sha=sha)
         rid = req["id"]
         self._ok(self.reviewer_tok, "claim_review", review_id=rid, reviewer_id=self.reviewer)
         self._ok(self.reviewer_tok, "record_review_verdict", review_id=rid, reviewer_id=self.reviewer, verdict=verdict, summary="LGTM" if verdict == "approved" else "needs work")
