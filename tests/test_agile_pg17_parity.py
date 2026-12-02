@@ -387,7 +387,7 @@ class TestAgilePg17Parity(unittest.TestCase):
             status, body = rpc('po_recall', {'program_code': 'P1', 'po_principal_id': 'sage'}, po_secret)
             self.assertEqual(status, 200, body)
             status, body = rpc('po_recall', {'program_code': 'P1', 'po_principal_id': 'sage', 'max_privacy_tier': 'local_only'}, po_secret)
-            self.assertEqual(status, 200, body)
+            self.assertEqual(status, 403, body)
             human_args = dict(approval_args, signer_id='mark')
             status, body = rpc('sign_approval', human_args, human_secret)
             self.assertEqual(status, 200, body)

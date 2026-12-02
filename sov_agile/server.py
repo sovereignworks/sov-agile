@@ -13,11 +13,10 @@ from uuid import UUID
 from psycopg import IntegrityError
 
 from . import __version__
-from .store import AgileStore
+from .store import AgileStore, PRIVACY_RANK
 
 # Findings addressed: shared HTTP/MCP scope enforcement and caller-bound memory.
 # Direct dispatch remains a trusted in-process interface.
-# Validation finding: transport tests and scrub_gate were not run in this read lane.
 MAX_BODY = 2 * 1024 * 1024
 _PAYLOAD_REJECTED = object()
 OPERATIONS = (
@@ -191,7 +190,7 @@ def _bind_identity(op, args, principal_id, scope='reader'):
     if not isinstance(principal_id, str) or not principal_id.strip():
         raise PermissionError('authenticated_principal_required')
     fields = IDENTITY_FIELDS
-    if op in ('po_remember', 'po_recall') and scope not in ('human', 'admin'):
+    if op in ('po_remember', 'po_recall'):
         fields += ('po_principal_id',)
     parameters = _parameters(op)
     for name in fields:
@@ -209,6 +208,15 @@ def dispatch_authenticated(store, op, args, *, principal_id, scope):
         raise ValueError('args_must_be_object')
     bound = dict(args)
     _bind_identity(op, bound, principal_id, scope)
+    if op == 'po_recall':
+        ceiling = store._principal_privacy_ceiling(principal_id)
+        requested = bound.get('max_privacy_tier')
+        if requested is None:
+            bound['max_privacy_tier'] = ceiling
+        elif not isinstance(requested, str) or requested not in PRIVACY_RANK:
+            raise ValueError('invalid_privacy_tier')
+        elif PRIVACY_RANK[requested] > PRIVACY_RANK[ceiling]:
+            raise PermissionError('privacy_tier_not_allowed')
     return dispatch_op(store, op, bound)
 
 
