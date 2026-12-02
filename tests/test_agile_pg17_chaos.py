@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 import uuid
@@ -246,11 +247,17 @@ class TestAgilePg17Chaos(unittest.TestCase):
         store.po_remember(program_code, 'tester', 'turn_summary', 'runtime role works')
         recalled = store.po_recall(program_code, 'tester')
         self.assertIsNotNone(recalled)
-        proc = subprocess.run([sys.executable, '-m', 'sov_agile', 'doctor', '--dsn', RUNTIME_DSN], capture_output=True, text=True, timeout=60)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        report = json.loads(proc.stdout.strip().splitlines()[-1])
-        self.assertTrue(report['ok'], report)
-        self.assertFalse(report['is_superuser'], report)
+        # 00560806: doctor DSN via temp 0400 --dsn-file instead of --dsn flag.
+        with tempfile.TemporaryDirectory() as tmp:
+            dsn_path = os.path.join(tmp, 'dsn')
+            with open(dsn_path, 'w', encoding='utf-8') as handle:
+                handle.write(RUNTIME_DSN)
+            os.chmod(dsn_path, 0o400)
+            proc = subprocess.run([sys.executable, '-m', 'sov_agile', 'doctor', '--dsn-file', dsn_path], capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertTrue(report['ok'], report)
+            self.assertFalse(report['is_superuser'], report)
 
     def test_mcp_stdio_bridge_e2e(self):
         store = AgileStore(DSN)
@@ -277,29 +284,38 @@ class TestAgilePg17Chaos(unittest.TestCase):
         base_env = {k: os.environ[k] for k in ('PATH', 'HOME', 'PYTHONPATH', 'SYSTEMROOT') if k in os.environ}
         denied = subprocess.run([sys.executable, '-m', 'sov_agile', 'mcp', '--url', base_url], input='', capture_output=True, text=True, timeout=15, env=base_env)
         self.assertEqual(denied.returncode, 2, denied.stderr)
-        child_env = dict(base_env, SOV_AGILE_MCP_TOKEN=factory_secret)
-        denied2 = subprocess.run([sys.executable, '-m', 'sov_agile', 'mcp', '--url', base_url, '--dsn', 'forbidden'], input='', capture_output=True, text=True, timeout=15, env=child_env)
-        self.assertEqual(denied2.returncode, 2, denied2.stderr)
-        self.assertIn('unrecognized arguments: --dsn', denied2.stderr)
+        # 00560806: MCP token via temp 0400 SOV_AGILE_MCP_TOKEN_FILE instead of SOV_AGILE_MCP_TOKEN env.
+        with tempfile.TemporaryDirectory() as tmp:
+            token_path = os.path.join(tmp, 'token')
+            with open(token_path, 'w', encoding='utf-8') as handle:
+                handle.write(factory_secret)
+            os.chmod(token_path, 0o400)
+            child_env = dict(base_env, SOV_AGILE_MCP_TOKEN_FILE=token_path)
+            denied2 = subprocess.run([sys.executable, '-m', 'sov_agile', 'mcp', '--url', base_url, '--dsn', 'forbidden'], input='', capture_output=True, text=True, timeout=15, env=child_env)
+            self.assertEqual(denied2.returncode, 2, denied2.stderr)
+            self.assertIn('unrecognized arguments: --dsn', denied2.stderr)
         def session(secret, calls):
-            env = dict(base_env, SOV_AGILE_MCP_TOKEN=secret)
-            requests = [{'jsonrpc': '2.0', 'id': index, 'method': method,
-                         'params': params or {}}
-                        for index, (method, params) in enumerate(calls, 1)]
-            payload = '\n'.join(json.dumps(req) for req in requests) + '\n'
-            with subprocess.Popen([sys.executable, '-m', 'sov_agile', 'mcp', '--url', base_url], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) as proc:
-                try:
-                    out, err = proc.communicate(input=payload, timeout=15)
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
-                        proc.communicate(timeout=5)
-            self.assertEqual(proc.returncode, 0, err)
-            responses = [json.loads(line) for line in out.splitlines() if line.strip()]
-            self.assertEqual(len(responses), len(requests))
-            self.assertEqual([response['id'] for response in responses],
-                             [request['id'] for request in requests])
-            return responses
+            # 00560806: MCP token via temp 0400 SOV_AGILE_MCP_TOKEN_FILE instead of SOV_AGILE_MCP_TOKEN env.
+            with tempfile.TemporaryDirectory() as tmp:
+                token_path = os.path.join(tmp, 'token')
+                with open(token_path, 'w', encoding='utf-8') as handle:
+                    handle.write(secret)
+                os.chmod(token_path, 0o400)
+                env = dict(base_env, SOV_AGILE_MCP_TOKEN_FILE=token_path)
+                requests = [{'jsonrpc': '2.0', 'id': index, 'method': method, 'params': params or {}} for index, (method, params) in enumerate(calls, 1)]
+                payload = '\n'.join(json.dumps(req) for req in requests) + '\n'
+                with subprocess.Popen([sys.executable, '-m', 'sov_agile', 'mcp', '--url', base_url], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) as proc:
+                    try:
+                        out, err = proc.communicate(input=payload, timeout=15)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 0, err)
+                responses = [json.loads(line) for line in out.splitlines() if line.strip()]
+                self.assertEqual(len(responses), len(requests))
+                self.assertEqual([response['id'] for response in responses], [request['id'] for request in requests])
+                return responses
         forged_args = {'program_code': program_code, 'artifact_kind': 'story', 'artifact_id': story_id, 'target_sha256': real_sha, 'outcome': 'approved', 'verbatim_quote': 'forged', 'signer_id': agent_id}
         factory_responses = session(factory_secret, [('initialize', {'protocolVersion': '2024-11-05', 'capabilities': {}, 'clientInfo': {'name': 'test', 'version': '0'}}), ('tools/list', {}), ('tools/call', {'name': 'list_programs', 'arguments': {}}), ('tools/call', {'name': 'sign_approval', 'arguments': forged_args})])
         init = factory_responses[0]
