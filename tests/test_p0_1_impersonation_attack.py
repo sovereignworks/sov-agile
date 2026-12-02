@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.parse
@@ -117,7 +118,13 @@ class ImpersonationAttackTests(unittest.TestCase):
         program_code, story_id, real_sha = self._seed_story(store, suffix, mark_id)
         mark_tok, agent_tok = uuid4().hex, uuid4().hex
         base = self._start({mark_tok: {"principal": mark_id, "scope": "human"}, agent_tok: {"principal": agent_id, "scope": "factory"}})
-        child_env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""), "SOV_AGILE_MCP_TOKEN": agent_tok}
+        # 00560806: MCP token via temp 0400 SOV_AGILE_MCP_TOKEN_FILE instead of SOV_AGILE_MCP_TOKEN env.
+        token_file = tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8")
+        token_file.write(agent_tok)
+        token_file.close()
+        os.chmod(token_file.name, 0o400)
+        self.addCleanup(os.unlink, token_file.name)
+        child_env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""), "SOV_AGILE_MCP_TOKEN_FILE": token_file.name}
         if os.environ.get("PYTHONPATH"):
             child_env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         requests = [
@@ -167,7 +174,13 @@ class ImpersonationAttackTests(unittest.TestCase):
     def test_offline_admin_cli_can_upsert_principal_on_db_host(self):
         suffix = uuid4().hex[:8]
         new_id = f"cli-{suffix}"
-        result = subprocess.run([sys.executable, "-m", "sov_agile", "admin-upsert-principal", "--dsn", DSN, "--id", new_id, "--kind", "agent", "--display-name", "CLI Agent", "--model-family", "meta"], capture_output=True, text=True, timeout=15)
+        # 00560806: admin DSN via temp 0400 --dsn-file instead of --dsn flag.
+        dsn_file = tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8")
+        dsn_file.write(DSN)
+        dsn_file.close()
+        os.chmod(dsn_file.name, 0o400)
+        self.addCleanup(os.unlink, dsn_file.name)
+        result = subprocess.run([sys.executable, "-m", "sov_agile", "admin-upsert-principal", "--dsn-file", dsn_file.name, "--id", new_id, "--kind", "agent", "--display-name", "CLI Agent", "--model-family", "meta"], capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         row = self._principal_row(new_id)
         self.assertEqual(row[0], "agent")

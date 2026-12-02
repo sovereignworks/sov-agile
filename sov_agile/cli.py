@@ -11,16 +11,21 @@ from threading import Thread
 from urllib.parse import urlsplit
 
 from . import __version__, db, migrator, server
+from .secrets_loader import load_secret_file
 from .store import AgileStore
 
-# Findings addressed: MCP holds one token and proxies HTTP without resolving a DSN.
-# Principal provisioning is available only through the offline admin command.
-# Diagnostics expose sanitized exception types only.
-# Validation finding: tests and static gates were not run in this read lane.
-# No files, credential stores, databases, or services were accessed or changed.
 DEFAULT_MIGRATIONS = Path(__file__).resolve().parent.parent / 'migrations'
 if (Path(__file__).resolve().parent / 'migrations').is_dir():
     DEFAULT_MIGRATIONS = Path(__file__).resolve().parent / 'migrations'
+
+FORBIDDEN_FLAGS = {
+    'dsn': 'dsn_cli_flag_forbidden: pass --dsn-file, '
+           'SOV_AGILE_DATABASE_URL_FILE, or CREDENTIALS_DIRECTORY',
+    'tokens_env': 'tokens_env_forbidden: pass --tokens-file, '
+                  'SOV_AGILE_TOKENS_FILE, or CREDENTIALS_DIRECTORY',
+    'token_env': 'token_env_forbidden: pass --token-file, '
+                 'SOV_AGILE_MCP_TOKEN_FILE, or CREDENTIALS_DIRECTORY',
+}
 
 
 class _ArgumentParser(argparse.ArgumentParser):
@@ -30,16 +35,67 @@ class _ArgumentParser(argparse.ArgumentParser):
     def print_usage(self, file=None):
         super().print_usage(file=sys.stderr if file is None else file)
 
+    def error(self, message):
+        prefix = 'unrecognized arguments:'
+        if message.startswith(prefix):
+            flags = [token.split('=', 1)[0]
+                     for token in message[len(prefix):].split()
+                     if token.startswith('-')]
+            message = prefix + (' ' + ' '.join(flags) if flags else '')
+        message = re.sub(r'://\S*', '://[REDACTED]', message)
+        self.print_usage(file=sys.stderr)
+        print(f'{self.prog}: error: {message}', file=sys.stderr)
+        self.exit(2)
+
 
 def _emit(value, stream=None):
     print(json.dumps(value, separators=(',', ':'), allow_nan=False),
           file=sys.stdout if stream is None else stream, flush=True)
 
 
+def _safe_exception_message(exc):
+    """Allow known diagnostics without echoing paths, input, or driver errors."""
+    message = str(exc)
+    if type(exc) is ValueError:
+        safe_messages = set(FORBIDDEN_FLAGS.values()) | {
+            'url_required', 'invalid_url', 'invalid_url_port', 'tokens_required',
+            'invalid_json_constant', 'duplicate_json_key',
+            'migration_table_declarations_missing',
+        }
+        for name in ('SOV_AGILE_DATABASE_URL', 'SOV_AGILE_TOKENS',
+                     'SOV_AGILE_MCP_TOKEN'):
+            safe_messages.update({
+                f'{name} must not be passed in environment; '
+                f'use {name}_FILE or CREDENTIALS_DIRECTORY',
+                f'missing secret file for {name}',
+                f'empty secret file for {name}',
+            })
+        if message in safe_messages:
+            return message
+    if type(exc) is PermissionError:
+        for reason in ('must not be a symlink', 'must be a regular file'):
+            if message.startswith('secret file ') and message.endswith(' ' + reason):
+                return 'secret file ' + reason
+        if re.fullmatch(
+                r'insecure mode 0o[0-7]+ on secret file .*; require 0400 or 0600',
+                message, re.S):
+            return 'insecure mode on secret file; require 0400 or 0600'
+        if message == 'secret file changed while opening':
+            return message
+        return 'secret file access denied'
+    if isinstance(exc, FileNotFoundError):
+        return 'file not found'
+    if isinstance(exc, UnicodeError):
+        return 'invalid text encoding'
+    if isinstance(exc, json.JSONDecodeError):
+        return 'invalid JSON'
+    return 'operation failed; exception details withheld'
+
+
 def _diagnostic(error, exc, **fields):
     exception_type = re.sub(r'[^A-Za-z0-9_]', '_', type(exc).__name__)[:80]
     _emit({'error': error, 'exception_type': exception_type or 'Exception',
-           **fields}, sys.stderr)
+           'message': _safe_exception_message(exc), **fields}, sys.stderr)
 
 
 def _error(identifier, code, message):
@@ -132,10 +188,8 @@ def _load_json(text):
     return json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_unique_object)
 
 
-def _load_tokens(variable):
-    raw = os.environ.get(variable)
-    if not isinstance(raw, str) or not raw.strip():
-        raise ValueError('tokens_required')
+def _load_tokens(tokens_file=None):
+    raw = load_secret_file('SOV_AGILE_TOKENS', file_path=tokens_file, required=True)
     tokens = _load_json(raw)
     credentials = server.validate_tokens(tokens)
     if not credentials:
@@ -238,7 +292,7 @@ def _doctor(dsn, directory):
 
 
 def _serve(options, dsn):
-    tokens, _ = _load_tokens(options.tokens_env)
+    tokens, _ = _load_tokens(options.tokens_file)
     httpd = server.create_server(AgileStore(dsn), tokens, host=options.host,
                                 port=options.port,
                                 allow_non_loopback=options.allow_non_loopback)
@@ -270,12 +324,14 @@ def main(argv=None):
     commands = parser.add_subparsers(dest='command', required=True)
     for name in ('migrate', 'doctor', 'serve', 'admin-upsert-principal'):
         command = commands.add_parser(name)
-        command.add_argument('--dsn', help='Defaults to db.dsn_from_env()')
+        command.add_argument('--dsn', help=argparse.SUPPRESS)
+        command.add_argument('--dsn-file', help='Path to 0400 file containing PG DSN')
         command.add_argument('--migrations-dir', default=str(DEFAULT_MIGRATIONS))
         if name == 'serve':
             command.add_argument('--host', default='127.0.0.1')
             command.add_argument('--port', type=int, default=8772)
-            command.add_argument('--tokens-env', default='SOV_AGILE_TOKENS')
+            command.add_argument('--tokens-file', help='Path to 0400 JSON token file')
+            command.add_argument('--tokens-env', help=argparse.SUPPRESS)
             command.add_argument('--allow-non-loopback', action='store_true')
         elif name == 'admin-upsert-principal':
             command.add_argument('--id', required=True)
@@ -288,9 +344,13 @@ def main(argv=None):
             command.add_argument('--inactive', action='store_true')
     command = commands.add_parser('mcp')
     command.add_argument('--url', default=os.environ.get('SOV_AGILE_URL'))
-    command.add_argument('--token-env', default='SOV_AGILE_MCP_TOKEN')
+    command.add_argument('--token-file', help='Path to 0400 token file')
+    command.add_argument('--token-env', help=argparse.SUPPRESS)
     options = parser.parse_args(argv)
     try:
+        for flag, message in FORBIDDEN_FLAGS.items():
+            if getattr(options, flag, None) is not None:
+                raise ValueError(message)
         if options.command == 'mcp':
             if not isinstance(options.url, str) or not options.url.strip():
                 raise ValueError('url_required')
@@ -301,11 +361,10 @@ def main(argv=None):
                 raise ValueError('invalid_url')
             if url.port is not None and not 1 <= url.port <= 65535:
                 raise ValueError('invalid_url_port')
-            token = os.environ.get(options.token_env)
-            if not isinstance(token, str) or not token.strip():
-                raise ValueError('token_required')
+            token = load_secret_file(
+                'SOV_AGILE_MCP_TOKEN', file_path=options.token_file, required=True)
             return _stdio(url, token)
-        dsn = options.dsn if options.dsn is not None else db.dsn_from_env()
+        dsn = db.dsn_from_env(options.dsn_file)
         if options.command == 'doctor':
             return _doctor(dsn, options.migrations_dir)
         if options.command == 'migrate':
@@ -313,6 +372,8 @@ def main(argv=None):
                 summary = migrator.migrate(conn, options.migrations_dir)
             _emit(summary)
             return 0
+        if options.command == 'serve':
+            _load_tokens(options.tokens_file)
         status = _status(dsn, options.migrations_dir)
         if status['pending'] != []:
             _emit({'error': 'pending_migrations'}, sys.stderr)

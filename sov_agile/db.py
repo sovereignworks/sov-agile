@@ -1,15 +1,12 @@
 from contextlib import contextmanager
 from hashlib import sha256
 import json
-import os
 
 import psycopg
 from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 
-
-# Validation finding: PostgreSQL execution and scrub_gate were not run.
-# No credential stores or SOV databases were accessed and no files were written.
+from .secrets_loader import load_secret_file
 
 
 def connect(dsn):
@@ -30,11 +27,9 @@ def transaction(conn):
         yield conn
 
 
-def dsn_from_env():
-    dsn = os.environ.get('SOV_AGILE_DATABASE_URL')
-    if dsn is None or not dsn.strip():
-        raise RuntimeError('database_url_missing')
-    return dsn
+def dsn_from_env(dsn_file: str | None = None):
+    return load_secret_file(
+        'SOV_AGILE_DATABASE_URL', file_path=dsn_file, required=True)
 
 
 def sha256_canonical(obj) -> str:
