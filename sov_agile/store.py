@@ -110,6 +110,14 @@ class AgileStore:
             raise PermissionError('active_principal_required')
         return rows[0]['kind']
 
+    @atomic
+    def _principal_privacy_ceiling(self, principal_id: str) -> str:
+        rows = self._all('SELECT kind, model_family, active FROM principals WHERE id = %s',
+                         (principal_id,))
+        if not rows or rows[0]['active'] is not True:
+            raise PermissionError('active_principal_required')
+        return 'local_only' if (rows[0]['kind'] == 'human' or rows[0]['model_family'] == 'local') else 'external_ok'
+
     def _principal_scope(self, principal_id):
         kind = self._principal_kind(principal_id)
         return {'human': 'human', 'po': 'po', 'agent': 'factory',
