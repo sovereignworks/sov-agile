@@ -13,6 +13,7 @@ from uuid import UUID
 from psycopg import IntegrityError
 
 from . import __version__
+from .mcp_http import handle_mcp_http, jsonrpc_error
 from .store import AgileStore, PRIVACY_RANK
 
 # Findings addressed: shared HTTP/MCP scope enforcement and caller-bound memory.
@@ -333,6 +334,16 @@ def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
             return json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_object,
                               parse_constant=_reject_constant)
 
+        def _send_empty(self, status, *, allow=None):
+            self.send_response(status)
+            self.send_header('Content-Length', '0')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Connection', 'close')
+            if allow:
+                self.send_header('Allow', allow)
+            self.end_headers()
+            self.close_connection = True
+
         def do_GET(self):
             if self.path == '/health':
                 self._send(200, {'ok': True, 'service': 'sov-agile', 'version': __version__})
@@ -341,13 +352,41 @@ def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
                 return
             if self.path == '/v1/tools':
                 self._send(200, {'schema_version': 1, 'tools': tool_catalog()})
+            elif self.path == '/mcp':
+                self._send_empty(405, allow='POST')
             else:
                 self._send(404, {'ok': False, 'error': 'not_found'})
+
+        def do_DELETE(self):
+            if not self._authenticate():
+                return
+            if self.path == '/mcp':
+                self._send_empty(405, allow='POST')
+            else:
+                self._send(404, {'ok': False, 'error': 'not_found'})
+
+        def _handle_mcp(self):
+            try:
+                payload = self._read_payload()
+            except (ValueError, UnicodeDecodeError):
+                self._send(400, jsonrpc_error(None, -32700, 'Parse error'))
+                return
+            if payload is _PAYLOAD_REJECTED:
+                return
+            status, response = handle_mcp_http(
+                store, payload, principal_id=self.principal_id, scope=self.scope)
+            if response is None:
+                self._send_empty(status)
+            else:
+                self._send(status, response)
 
         def do_POST(self):
             correlation = None
             try:
                 if not self._authenticate():
+                    return
+                if self.path == '/mcp':
+                    self._handle_mcp()
                     return
                 if self.path != '/v1/rpc':
                     self._send(404, {'ok': False, 'error': 'not_found'})
