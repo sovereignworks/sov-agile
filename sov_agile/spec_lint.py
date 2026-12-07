@@ -5,10 +5,11 @@ import re
 
 REQUIRED_SECTIONS = ("goal", "acceptance criteria", "out of scope", "verification")
 _SECTION_RE = re.compile(
-    r"(?im)^(?:#{1,3}\s*|\*\*)(goal|acceptance criteria|out of scope|verification(?:\s*/\s*oracle)?)(?:\*\*)?:?\s*$"
+    r"(?im)^(?:#{1,3}\s*|\*\*)(goal|acceptance criteria|out of scope|verification(?:\s*/\s*oracle)?):?(?:\*\*)?:?\s*$"
 )
 _BULLET_RE = re.compile(r"(?m)^\s*(?:[-*]|\d+[.)])\s+\S")
-_PLACEHOLDER_RE = re.compile(r"\b(?:TBD|TODO|FIXME|XXX|coming soon|works well|looks good)\b", re.IGNORECASE)
+_CODE_SPAN_RE = re.compile(r"`[^`]*`")
+_PLACEHOLDER_RE = re.compile(r"(?:\b(?:TBD|FIXME|XXX)\b|\bTODO\s*:)")
 
 
 def _extract_sections(body: str) -> dict[str, str]:
@@ -58,7 +59,8 @@ def lint_story_body(title: str, body: str) -> dict:
     if "verification" in sections and len(ver_text) < 15:
         findings.append("verification_too_vague: specify concrete test command, HTTP/UI check, or oracle")
 
-    if _PLACEHOLDER_RE.search(clean_body):
+    stripped_body = _CODE_SPAN_RE.sub("", clean_body)
+    if _PLACEHOLDER_RE.search(stripped_body):
         findings.append("body_contains_placeholder_or_vague_phrase")
 
     return {

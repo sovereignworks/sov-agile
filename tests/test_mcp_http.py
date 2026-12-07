@@ -243,7 +243,7 @@ class TestMcpHttpEndpoint(unittest.TestCase):
         self.assertTrue(any(f.startswith("missing_section:") for f in lint_bad["findings"]))
 
         good_body = (
-            "## Goal\nAdd /info endpoint returning service metadata.\n\n"
+            "**Goal:**\nAdd a todo list /info endpoint returning service metadata.\n\n"
             "## Acceptance Criteria\n- GET /info returns HTTP 200 JSON\n- Includes service name and git sha\n\n"
             "## Out of Scope\n- Authentication or admin endpoints\n\n"
             "## Verification\nRun `python3 -W error -m unittest discover -s tests` and curl `/info`.\n"
