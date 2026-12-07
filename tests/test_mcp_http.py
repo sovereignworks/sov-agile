@@ -207,5 +207,85 @@ class TestMcpHttpEndpoint(unittest.TestCase):
         self.assertTrue(body["result"]["isError"])
 
 
+    def test_mcp_role_scoped_skills_lint_story_and_sprint_start(self):
+        # 1. prompts/list + prompts/get + resources/read are strictly role-scoped
+        status, _, body = self._mcp(self.factory_tok, "prompts/list")
+        self.assertEqual(status, 200)
+        self.assertIn("result", body)
+        factory_prompts = {p["name"] for p in body["result"]["prompts"]}
+        self.assertEqual(factory_prompts, {"author", "review", "oracle"})
+
+        status, _, body = self._mcp(self.po_tok, "prompts/list")
+        self.assertEqual(status, 200)
+        po_prompts = {p["name"] for p in body["result"]["prompts"]}
+        self.assertIn("vision", po_prompts)
+        self.assertIn("sprint_review", po_prompts)
+
+        status, _, body = self._mcp(self.factory_tok, "prompts/get", {"name": "author"})
+        self.assertEqual(status, 200)
+        self.assertIn("author", body["result"]["messages"][0]["content"]["text"].lower())
+
+        status, _, body = self._mcp(self.factory_tok, "prompts/get", {"name": "vision"})
+        self.assertEqual(status, 403)
+        self.assertEqual(body["error"]["code"], -32003)
+
+        status, _, body = self._mcp(self.factory_tok, "resources/read", {"uri": "sovworks://skills/vision.md"})
+        self.assertEqual(status, 403)
+        status, _, body = self._mcp(self.po_tok, "resources/read", {"uri": "sovworks://skills/vision.md"})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["result"]["contents"][0]["mimeType"], "text/markdown")
+
+        # 2. lint_story rejects vague stories and passes structured SpecKit-lite stories
+        status, _, body = self._call(self.po_tok, "lint_story", {"story_id": self.story["id"]})
+        self.assertEqual(status, 200)
+        lint_bad = json.loads(body["result"]["content"][0]["text"])["result"]
+        self.assertFalse(lint_bad["ok"])
+        self.assertTrue(any(f.startswith("missing_section:") for f in lint_bad["findings"]))
+
+        good_body = (
+            "**Goal:**\nAdd a todo list /info endpoint returning service metadata.\n\n"
+            "## Acceptance Criteria\n- GET /info returns HTTP 200 JSON\n- Includes service name and git sha\n\n"
+            "## Out of Scope\n- Authentication or admin endpoints\n\n"
+            "## Verification\nRun `python3 -W error -m unittest discover -s tests` and curl `/info`.\n"
+        )
+        status, _, body = self._call(self.po_tok, "create_story", {
+            "program_code": self.program, "vision_id": self.vision["id"],
+            "title": "Add /info metadata endpoint", "body": good_body,
+        })
+        self.assertEqual(status, 200)
+        good_story = json.loads(body["result"]["content"][0]["text"])["result"]
+        status, _, body = self._call(self.factory_tok, "lint_story", {"story_id": good_story["id"]})
+        self.assertEqual(status, 200)
+        lint_ok = json.loads(body["result"]["content"][0]["text"])["result"]
+        self.assertTrue(lint_ok["ok"], lint_ok)
+        self.assertEqual(lint_ok["acceptance_criteria_count"], 2)
+
+        # 3. plan_sprint -> start_sprint (po/human only) -> list_sprint_stories -> pause_sprint (factory allowed)
+        status, _, body = self._call(self.po_tok, "plan_sprint", {
+            "program_code": self.program, "goal": "Sprint 1", "story_ids": [good_story["id"]],
+        })
+        self.assertEqual(status, 200)
+        sprint = json.loads(body["result"]["content"][0]["text"])["result"]
+        self.assertEqual(sprint["status"], "planned")
+
+        status, _, _ = self._call(self.factory_tok, "start_sprint", {"sprint_id": sprint["id"]})
+        self.assertEqual(status, 403)
+
+        status, _, body = self._call(self.mark_tok, "start_sprint", {"sprint_id": sprint["id"]})
+        self.assertEqual(status, 200)
+        started = json.loads(body["result"]["content"][0]["text"])["result"]
+        self.assertEqual(started["status"], "active")
+
+        status, _, body = self._call(self.factory_tok, "list_sprint_stories", {"sprint_id": sprint["id"]})
+        self.assertEqual(status, 200)
+        items = json.loads(body["result"]["content"][0]["text"])["result"]
+        self.assertEqual([s["id"] for s in items], [good_story["id"]])
+
+        status, _, body = self._call(self.factory_tok, "pause_sprint", {"sprint_id": sprint["id"], "reason": "escalation"})
+        self.assertEqual(status, 200)
+        paused = json.loads(body["result"]["content"][0]["text"])["result"]
+        self.assertEqual(paused["status"], "paused")
+
+
 if __name__ == "__main__":
     unittest.main()
