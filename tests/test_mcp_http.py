@@ -211,6 +211,7 @@ class TestMcpHttpEndpoint(unittest.TestCase):
         # 1. prompts/list + prompts/get + resources/read are strictly role-scoped
         status, _, body = self._mcp(self.factory_tok, "prompts/list")
         self.assertEqual(status, 200)
+        self.assertIn("result", body)
         factory_prompts = {p["name"] for p in body["result"]["prompts"]}
         self.assertEqual(factory_prompts, {"author", "review", "oracle"})
 
