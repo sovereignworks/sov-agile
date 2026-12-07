@@ -24,27 +24,28 @@ OPERATIONS = (
     'upsert_program', 'list_programs',
     'create_vision', 'revise_vision', 'list_visions', 'create_mvp', 'list_mvps',
     'create_story', 'update_story', 'transition_story', 'rank_stories',
-    'story_history', 'query_backlog', 'plan_sprint', 'list_sprints',
-    'pause_sprint', 'resume_sprint', 'close_sprint', 'record_evidence',
-    'record_delivery', 'record_decision', 'sign_approval', 'artifact_content_sha256',
-    'request_review', 'claim_review', 'record_review_verdict', 'record_review_merge',
-    'record_observation', 'propose_feedback_story', 'po_remember', 'po_recall',
+    'story_history', 'query_backlog', 'lint_story', 'plan_sprint', 'list_sprints',
+    'list_sprint_stories', 'start_sprint', 'pause_sprint', 'resume_sprint', 'close_sprint',
+    'record_evidence', 'record_delivery', 'record_decision', 'sign_approval',
+    'artifact_content_sha256', 'request_review', 'claim_review', 'record_review_verdict',
+    'record_review_merge', 'record_observation', 'propose_feedback_story',
+    'po_remember', 'po_recall',
 )
 READ_OPS = frozenset((
-    'list_programs', 'list_visions', 'list_mvps', 'list_sprints', 'story_history',
-    'query_backlog', 'artifact_content_sha256', 'po_recall',
+    'list_programs', 'list_visions', 'list_mvps', 'list_sprints', 'list_sprint_stories',
+    'story_history', 'query_backlog', 'lint_story', 'artifact_content_sha256', 'po_recall',
 ))
 SCOPE_OPS = {
     'reader': READ_OPS,
     'factory': READ_OPS | frozenset((
-        'transition_story', 'record_evidence', 'record_delivery', 'request_review',
+        'transition_story', 'pause_sprint', 'record_evidence', 'record_delivery', 'request_review',
         'claim_review', 'record_review_verdict', 'record_review_merge',
         'record_observation', 'propose_feedback_story',
     )),
     'po': READ_OPS | frozenset((
         'upsert_program', 'create_vision', 'revise_vision', 'create_mvp',
         'create_story', 'update_story', 'rank_stories', 'plan_sprint',
-        'pause_sprint', 'resume_sprint', 'close_sprint', 'record_decision',
+        'start_sprint', 'pause_sprint', 'resume_sprint', 'close_sprint', 'record_decision',
         'propose_feedback_story', 'po_remember', 'po_recall',
     )),
     'human': frozenset(OPERATIONS),

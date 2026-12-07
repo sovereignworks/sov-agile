@@ -8,6 +8,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from .db import connect, sha256_canonical, transaction
+from .spec_lint import lint_story_body
 from .store_governance import (
     APPROVAL_TABLES,
     ARTIFACT_FIELDS,
@@ -343,12 +344,29 @@ class AgileStore(GovernanceStoreMixin):
             WHERE (%s::text IS NULL OR program_code = %s) ORDER BY created_at, id''',
             (program_code, program_code))
 
+    @atomic
+    def list_sprint_stories(self, sprint_id: str) -> list:
+        self._get('sprints', sprint_id)
+        return self._all('''SELECT ss.position, s.* FROM sprint_stories ss
+            JOIN stories s ON s.id = ss.story_id
+            WHERE ss.sprint_id = %s ORDER BY ss.position, s.id''', (sprint_id,))
+
+    @atomic
+    def lint_story(self, story_id: str) -> dict:
+        row = self._get('stories', story_id)
+        report = lint_story_body(row['title'], row['body'])
+        return {'story_id': row['id'], 'status': row['status'], **report}
+
     def _transition_sprint(self, sprint_id, expected, status):
         row = self._get('sprints', sprint_id)
         if row['status'] not in (expected if isinstance(expected, tuple) else (expected,)):
             raise ValueError('invalid_sprint_transition')
         return self._one('UPDATE sprints SET status = %s WHERE id = %s RETURNING *',
                          (status, sprint_id))
+
+    @atomic
+    def start_sprint(self, sprint_id: str) -> dict:
+        return self._transition_sprint(sprint_id, 'planned', 'active')
 
     @atomic
     def pause_sprint(self, sprint_id: str, *, reason: str = '') -> dict:
