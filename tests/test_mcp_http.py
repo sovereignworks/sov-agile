@@ -1,0 +1,211 @@
+"""Real PG17 + HTTP integration tests for role-scoped /mcp JSON-RPC endpoint."""
+import http.client
+import json
+import os
+import threading
+import unittest
+from uuid import uuid4
+
+import psycopg
+
+from sov_agile import db, migrator
+from sov_agile.cli import DEFAULT_MIGRATIONS
+from sov_agile.server import OPERATIONS, READ_OPS, SCOPE_OPS, create_server
+from sov_agile.store import AgileStore
+
+DSN = os.environ.get("SOV_AGILE_TEST_DSN")
+
+
+@unittest.skipUnless(DSN, "SOV_AGILE_TEST_DSN is not set")
+class TestMcpHttpEndpoint(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with db.connect(DSN) as conn:
+            migrator.migrate(conn, DEFAULT_MIGRATIONS)
+
+    def setUp(self):
+        sfx = uuid4().hex[:8]
+        self.mark = f"mark-{sfx}"
+        self.po = f"po-{sfx}"
+        self.factory = f"factory-{sfx}"
+        self.reader = f"reader-{sfx}"
+        self.tokens = {
+            f"tok-mark-{sfx}": {"principal": self.mark, "scope": "human"},
+            f"tok-po-{sfx}": {"principal": self.po, "scope": "po"},
+            f"tok-factory-{sfx}": {"principal": self.factory, "scope": "factory"},
+            f"tok-reader-{sfx}": {"principal": self.reader, "scope": "reader"},
+        }
+        self.mark_tok, self.po_tok, self.factory_tok, self.reader_tok = self.tokens.keys()
+        store = AgileStore(DSN)
+        store.upsert_principal(self.mark, "human", "Mark")
+        store.upsert_principal(self.po, "po", "PO", model_family="google")
+        store.upsert_principal(self.factory, "agent", "Factory", model_family="openai")
+        store.upsert_principal(self.reader, "service", "Council")
+        self.program = f"PRG-{sfx}"
+        store.upsert_program(self.program, f"Program {sfx}", owner_principal_id=self.po)
+        self.vision = store.create_vision(self.program, "Vision 1", "Ship products", authored_by=self.po)
+        self.story = store.create_story(
+            self.program, self.vision["id"], "Story 1", "Real MCP proof",
+            accountable_po_id=self.po, actor_id=self.po,
+        )
+        self.story_sha = store.artifact_content_sha256("story", self.story["id"])
+        self.srv = create_server(store, self.tokens, host="127.0.0.1", port=0)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+
+    def _raw(self, method, path, token=None, body=None):
+        headers = {}
+        if token is not None:
+            headers["Authorization"] = "Bearer " + token
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+            return resp.status, dict(resp.getheaders()), (json.loads(raw) if raw else None)
+        finally:
+            conn.close()
+
+    def _mcp(self, token, method, params=None, *, req_id=1, notify=False):
+        msg = {"jsonrpc": "2.0", "method": method}
+        if not notify:
+            msg["id"] = req_id
+        if params is not None:
+            msg["params"] = params
+        return self._raw("POST", "/mcp", token=token, body=json.dumps(msg).encode("utf-8"))
+
+    def _call(self, token, name, arguments=None, req_id=1):
+        return self._mcp(token, "tools/call", {"name": name, "arguments": arguments or {}}, req_id=req_id)
+
+    def test_mcp_auth_lifecycle_and_methods(self):
+        status, headers, _ = self._raw("POST", "/mcp", token=None, body=b'{"jsonrpc":"2.0","id":1,"method":"ping"}')
+        self.assertEqual(status, 401)
+        self.assertEqual(headers.get("WWW-Authenticate"), "Bearer")
+        status, headers, _ = self._raw("GET", "/mcp", token=self.reader_tok)
+        self.assertEqual(status, 405)
+        self.assertEqual(headers.get("Allow"), "POST")
+        status, _, _ = self._raw("DELETE", "/mcp", token=self.reader_tok)
+        self.assertEqual(status, 405)
+        status, _, body = self._mcp(self.factory_tok, "initialize", {"protocolVersion": "2025-03-26"})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["result"]["protocolVersion"], "2025-03-26")
+        self.assertEqual(body["result"]["serverInfo"]["name"], "sov-agile")
+        status, _, body = self._mcp(self.factory_tok, "notifications/initialized", notify=True)
+        self.assertEqual(status, 202)
+        self.assertIsNone(body)
+        status, _, body = self._mcp(self.factory_tok, "ping", req_id=2)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["result"], {})
+        status, _, body = self._mcp(self.factory_tok, "no/such_method", req_id=3)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["error"]["code"], -32601)
+        status, _, body = self._raw("POST", "/mcp", token=self.factory_tok, body=b"{bad-json")
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["code"], -32700)
+
+    def test_tools_list_is_role_scoped(self):
+        expected = {
+            self.reader_tok: set(READ_OPS),
+            self.factory_tok: set(SCOPE_OPS["factory"]),
+            self.po_tok: set(SCOPE_OPS["po"]),
+            self.mark_tok: set(OPERATIONS),
+        }
+        for tok, want in expected.items():
+            status, _, body = self._mcp(tok, "tools/list")
+            self.assertEqual(status, 200)
+            got = {tool["name"] for tool in body["result"]["tools"]}
+            self.assertEqual(got, want)
+            self.assertNotIn("upsert_principal", got)
+
+    def test_factory_allowed_ops_and_403_on_privileged_ops(self):
+        status, _, body = self._call(self.factory_tok, "story_history", {"story_id": self.story["id"]})
+        self.assertEqual(status, 200)
+        self.assertFalse(body["result"]["isError"])
+        hist = json.loads(body["result"]["content"][0]["text"])
+        self.assertTrue(hist["ok"])
+        self.assertGreaterEqual(len(hist["result"]), 1)
+
+        status, _, body = self._call(self.factory_tok, "po_recall", {"program_code": self.program})
+        self.assertEqual(status, 200)
+        self.assertFalse(body["result"]["isError"])
+
+        status, _, body = self._call(self.factory_tok, "record_evidence", {
+            "story_id": self.story["id"], "kind": "test", "passed": True,
+            "summary": "mcp unit pass", "exit_code": 0, "artifact_sha256": "a" * 64,
+        })
+        self.assertEqual(status, 200)
+        self.assertFalse(body["result"]["isError"])
+        ev_id = json.loads(body["result"]["content"][0]["text"])["result"]["id"]
+        with psycopg.connect(DSN) as conn:
+            row = conn.execute("SELECT recorded_by FROM evidence WHERE id = %s", (ev_id,)).fetchone()
+        self.assertEqual(row[0], self.factory)
+
+        status, _, body = self._call(self.factory_tok, "record_delivery", {
+            "story_id": self.story["id"], "repo": "sovereignworks/sov-canary",
+            "commit_sha": "b" * 40, "environment": "uat", "status": "verified",
+            "evidence_ids": [ev_id],
+        })
+        self.assertEqual(status, 200)
+        self.assertFalse(body["result"]["isError"])
+        delivery_id = json.loads(body["result"]["content"][0]["text"])["result"]["id"]
+
+        status, _, body = self._call(self.factory_tok, "record_observation", {
+            "delivery_id": delivery_id, "kind": "observation",
+            "severity": "info", "summary": "healthy deploy",
+        })
+        self.assertEqual(status, 200)
+        self.assertFalse(body["result"]["isError"])
+
+        status, _, body = self._call(self.factory_tok, "sign_approval", {
+            "program_code": self.program, "artifact_kind": "story", "artifact_id": self.story["id"],
+            "target_sha256": self.story_sha, "outcome": "approved", "verbatim_quote": "forged",
+        })
+        self.assertEqual(status, 403)
+        self.assertEqual(body["error"]["code"], -32003)
+
+        status, _, body = self._call(self.factory_tok, "create_vision", {
+            "program_code": self.program, "title": "Rogue", "body": "Nope",
+        })
+        self.assertEqual(status, 403)
+        self.assertEqual(body["error"]["code"], -32003)
+
+        status, _, body = self._call(self.factory_tok, "record_evidence", {
+            "story_id": self.story["id"], "kind": "test", "passed": True,
+            "summary": "spoof", "recorded_by": self.mark,
+        })
+        self.assertEqual(status, 403)
+
+        status, _, body = self._call(self.reader_tok, "list_visions", {"program_code": self.program})
+        self.assertEqual(status, 200)
+        self.assertFalse(body["result"]["isError"])
+        status, _, _ = self._call(self.reader_tok, "record_observation", {
+            "delivery_id": delivery_id, "kind": "observation", "severity": "info", "summary": "denied",
+        })
+        self.assertEqual(status, 403)
+
+        status, _, body = self._call(self.mark_tok, "artifact_content_sha256", {
+            "artifact_kind": "story", "artifact_id": self.story["id"],
+        })
+        self.assertEqual(status, 200)
+        fresh_sha = json.loads(body["result"]["content"][0]["text"])["result"]
+        status, _, body = self._call(self.mark_tok, "sign_approval", {
+            "program_code": self.program, "artifact_kind": "story", "artifact_id": self.story["id"],
+            "target_sha256": fresh_sha, "outcome": "approved", "verbatim_quote": "Mark approves",
+        })
+        self.assertEqual(status, 200)
+        self.assertFalse(body["result"]["isError"])
+        with psycopg.connect(DSN) as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM approvals WHERE artifact_id = %s", (self.story["id"],)).fetchone()[0]
+        self.assertEqual(cnt, 1)
+
+        status, _, body = self._call(self.factory_tok, "story_history", {})
+        self.assertEqual(status, 200)
+        self.assertTrue(body["result"]["isError"])
+
+
+if __name__ == "__main__":
+    unittest.main()
