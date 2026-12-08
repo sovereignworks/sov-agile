@@ -299,8 +299,28 @@ class TestMcpHttpEndpoint(unittest.TestCase):
         self.assertEqual(status, 200)
         resumed = json.loads(body["result"]["content"][0]["text"])["result"]
         self.assertEqual(resumed["status"], "active")
+        self.assertIsNotNone(resumed["started_at"])
+
+        # Planned -> paused -> resumed must also set started_at
+        status, _, body = self._call(self.po_tok, "plan_sprint", {
+            "program_code": self.program, "goal": "Sprint 2", "story_ids": [good_story["id"]],
+        })
+        self.assertEqual(status, 200)
+        sp2 = json.loads(body["result"]["content"][0]["text"])["result"]
+        status, _, _ = self._call(self.po_tok, "pause_sprint", {"sprint_id": sp2["id"], "reason": "hold"})
+        self.assertEqual(status, 200)
+        status, _, body = self._call(self.mark_tok, "resume_sprint", {"sprint_id": sp2["id"], "reason": "go"})
+        self.assertEqual(status, 200)
+        sp2_resumed = json.loads(body["result"]["content"][0]["text"])["result"]
+        self.assertEqual(sp2_resumed["status"], "active")
+        self.assertIsNotNone(sp2_resumed["started_at"])
 
         # 4. story_history returns reviews and deployment_observations
+        status, _, body = self._call(self.factory_tok, "request_review", {
+            "story_id": good_story["id"], "target_sha": "d" * 40,
+        })
+        self.assertEqual(status, 200)
+        rev_id = json.loads(body["result"]["content"][0]["text"])["result"]["id"]
         status, _, body = self._call(self.factory_tok, "record_evidence", {
             "story_id": good_story["id"], "kind": "test", "passed": True,
             "summary": "unit pass", "exit_code": 0, "artifact_sha256": "c" * 64,
@@ -321,7 +341,7 @@ class TestMcpHttpEndpoint(unittest.TestCase):
         status, _, body = self._call(self.po_tok, "story_history", {"story_id": good_story["id"]})
         self.assertEqual(status, 200)
         hist = json.loads(body["result"]["content"][0]["text"])["result"]
-        self.assertIn("reviews", hist)
+        self.assertEqual([r["id"] for r in hist["reviews"]], [rev_id])
         self.assertEqual(len(hist["observations"]), 1)
         self.assertEqual(hist["observations"][0]["summary"], "oracle observation")
 

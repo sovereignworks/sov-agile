@@ -371,15 +371,14 @@ class AgileStore(GovernanceStoreMixin):
         row = self._get('sprints', sprint_id)
         if row['status'] not in (expected if isinstance(expected, tuple) else (expected,)):
             raise ValueError('invalid_sprint_transition')
+        if status == 'active':
+            return self._one("UPDATE sprints SET status = 'active', started_at = COALESCE(started_at, now()) WHERE id = %s RETURNING *", (sprint_id,))
         return self._one('UPDATE sprints SET status = %s WHERE id = %s RETURNING *',
                          (status, sprint_id))
 
     @atomic
     def start_sprint(self, sprint_id: str) -> dict:
-        row = self._get('sprints', sprint_id)
-        if row['status'] != 'planned':
-            raise ValueError('invalid_sprint_transition')
-        return self._one("UPDATE sprints SET status = 'active', started_at = COALESCE(started_at, now()) WHERE id = %s RETURNING *", (sprint_id,))
+        return self._transition_sprint(sprint_id, 'planned', 'active')
 
     @atomic
     def pause_sprint(self, sprint_id: str, *, reason: str = '') -> dict:
