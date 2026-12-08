@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   test-pg17:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.SOV_RUNNER_LABEL || 'ubuntu-latest' }}
     services:
       postgres:
         image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
@@ -26,11 +26,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.12"
-      - name: Install dependencies
-        run: python3 -m pip install --upgrade "psycopg[binary]>=3.2"
+      - name: Create Python 3.12 venv and install dependencies
+        run: |
+          /usr/bin/python3 -m venv .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/python3 -m pip install --upgrade "psycopg[binary]>=3.2"
       - name: Migrate and provision least-privilege runtime role on PG 17
         env:
           SOV_AGILE_TEST_DSN: postgresql://postgres:testpass@127.0.0.1:5432/sov_agile_test
