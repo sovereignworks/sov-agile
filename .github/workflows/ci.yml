@@ -30,7 +30,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install dependencies
-        run: python3 -m pip install --upgrade "psycopg[binary]>=3.2"
+        run: |
+          python3 -m pip install --upgrade "psycopg[binary]>=3.2"
+          echo "PYTHONPATH=$(python3 -c 'import site; print(":".join(site.getsitepackages()))')" >> "$GITHUB_ENV"
       - name: Migrate and provision least-privilege runtime role on PG 17
         env:
           SOV_AGILE_TEST_DSN: postgresql://postgres:testpass@127.0.0.1:5432/sov_agile_test
