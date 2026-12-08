@@ -307,6 +307,11 @@ class AgileStore(GovernanceStoreMixin):
         for table in ('story_events', 'evidence', 'deliveries'):
             result[table] = self._all(sql.SQL('SELECT * FROM {} WHERE story_id = %s '
                 'ORDER BY created_at, id').format(sql.Identifier(table)), (story_id,))
+        result['reviews'] = self._all('''SELECT * FROM review_requests WHERE story_id = %s
+            ORDER BY created_at, id''', (story_id,))
+        result['observations'] = self._all('''SELECT * FROM deployment_observations
+            WHERE delivery_id IN (SELECT id FROM deliveries WHERE story_id = %s)
+            ORDER BY created_at, id''', (story_id,))
         result['approvals'] = self._all('''SELECT * FROM approvals WHERE
             (artifact_kind = 'story' AND artifact_id = %s) OR
             (artifact_kind = 'delivery' AND artifact_id IN
@@ -366,6 +371,8 @@ class AgileStore(GovernanceStoreMixin):
         row = self._get('sprints', sprint_id)
         if row['status'] not in (expected if isinstance(expected, tuple) else (expected,)):
             raise ValueError('invalid_sprint_transition')
+        if status == 'active':
+            return self._one("UPDATE sprints SET status = 'active', started_at = COALESCE(started_at, now()) WHERE id = %s RETURNING *", (sprint_id,))
         return self._one('UPDATE sprints SET status = %s WHERE id = %s RETURNING *',
                          (status, sprint_id))
 

@@ -120,6 +120,10 @@ class TestMcpHttpEndpoint(unittest.TestCase):
             got = {tool["name"] for tool in body["result"]["tools"]}
             self.assertEqual(got, want)
             self.assertNotIn("upsert_principal", got)
+            for tool in body["result"]["tools"]:
+                req = set(tool["inputSchema"].get("required", []))
+                self.assertNotIn("po_principal_id", req, tool["name"])
+                self.assertNotIn("reviewer_id", req, tool["name"])
 
     def test_factory_allowed_ops_and_403_on_privileged_ops(self):
         status, _, body = self._call(self.factory_tok, "story_history", {"story_id": self.story["id"]})
@@ -260,7 +264,7 @@ class TestMcpHttpEndpoint(unittest.TestCase):
         self.assertTrue(lint_ok["ok"], lint_ok)
         self.assertEqual(lint_ok["acceptance_criteria_count"], 2)
 
-        # 3. plan_sprint -> start_sprint (po/human only) -> list_sprint_stories -> pause_sprint (factory allowed)
+        # 3. plan_sprint -> start_sprint (human only) -> list_sprint_stories -> pause_sprint (factory allowed) -> resume_sprint (human only)
         status, _, body = self._call(self.po_tok, "plan_sprint", {
             "program_code": self.program, "goal": "Sprint 1", "story_ids": [good_story["id"]],
         })
@@ -270,11 +274,14 @@ class TestMcpHttpEndpoint(unittest.TestCase):
 
         status, _, _ = self._call(self.factory_tok, "start_sprint", {"sprint_id": sprint["id"]})
         self.assertEqual(status, 403)
+        status, _, _ = self._call(self.po_tok, "start_sprint", {"sprint_id": sprint["id"]})
+        self.assertEqual(status, 403)
 
         status, _, body = self._call(self.mark_tok, "start_sprint", {"sprint_id": sprint["id"]})
         self.assertEqual(status, 200)
         started = json.loads(body["result"]["content"][0]["text"])["result"]
         self.assertEqual(started["status"], "active")
+        self.assertIsNotNone(started["started_at"])
 
         status, _, body = self._call(self.factory_tok, "list_sprint_stories", {"sprint_id": sprint["id"]})
         self.assertEqual(status, 200)
@@ -285,6 +292,58 @@ class TestMcpHttpEndpoint(unittest.TestCase):
         self.assertEqual(status, 200)
         paused = json.loads(body["result"]["content"][0]["text"])["result"]
         self.assertEqual(paused["status"], "paused")
+
+        status, _, _ = self._call(self.po_tok, "resume_sprint", {"sprint_id": sprint["id"], "reason": "ai try"})
+        self.assertEqual(status, 403)
+        status, _, body = self._call(self.mark_tok, "resume_sprint", {"sprint_id": sprint["id"], "reason": "human ok"})
+        self.assertEqual(status, 200)
+        resumed = json.loads(body["result"]["content"][0]["text"])["result"]
+        self.assertEqual(resumed["status"], "active")
+        self.assertIsNotNone(resumed["started_at"])
+
+        # Planned -> paused -> resumed must also set started_at
+        status, _, body = self._call(self.po_tok, "plan_sprint", {
+            "program_code": self.program, "goal": "Sprint 2", "story_ids": [good_story["id"]],
+        })
+        self.assertEqual(status, 200)
+        sp2 = json.loads(body["result"]["content"][0]["text"])["result"]
+        status, _, _ = self._call(self.po_tok, "pause_sprint", {"sprint_id": sp2["id"], "reason": "hold"})
+        self.assertEqual(status, 200)
+        status, _, body = self._call(self.mark_tok, "resume_sprint", {"sprint_id": sp2["id"], "reason": "go"})
+        self.assertEqual(status, 200)
+        sp2_resumed = json.loads(body["result"]["content"][0]["text"])["result"]
+        self.assertEqual(sp2_resumed["status"], "active")
+        self.assertIsNotNone(sp2_resumed["started_at"])
+
+        # 4. story_history returns reviews and deployment_observations
+        status, _, body = self._call(self.factory_tok, "request_review", {
+            "story_id": good_story["id"], "target_sha": "d" * 40,
+        })
+        self.assertEqual(status, 200)
+        rev_id = json.loads(body["result"]["content"][0]["text"])["result"]["id"]
+        status, _, body = self._call(self.factory_tok, "record_evidence", {
+            "story_id": good_story["id"], "kind": "test", "passed": True,
+            "summary": "unit pass", "exit_code": 0, "artifact_sha256": "c" * 64,
+        })
+        self.assertEqual(status, 200)
+        ev_id = json.loads(body["result"]["content"][0]["text"])["result"]["id"]
+        status, _, body = self._call(self.factory_tok, "record_delivery", {
+            "story_id": good_story["id"], "repo": "sovereignworks/sov-canary",
+            "commit_sha": "d" * 40, "environment": "uat", "status": "verified",
+            "evidence_ids": [ev_id],
+        })
+        self.assertEqual(status, 200)
+        del_id = json.loads(body["result"]["content"][0]["text"])["result"]["id"]
+        status, _, body = self._call(self.factory_tok, "record_observation", {
+            "delivery_id": del_id, "kind": "feedback", "severity": "warn", "summary": "oracle observation",
+        })
+        self.assertEqual(status, 200)
+        status, _, body = self._call(self.po_tok, "story_history", {"story_id": good_story["id"]})
+        self.assertEqual(status, 200)
+        hist = json.loads(body["result"]["content"][0]["text"])["result"]
+        self.assertEqual([r["id"] for r in hist["reviews"]], [rev_id])
+        self.assertEqual(len(hist["observations"]), 1)
+        self.assertEqual(hist["observations"][0]["summary"], "oracle observation")
 
 
 if __name__ == "__main__":
