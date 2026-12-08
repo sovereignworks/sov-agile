@@ -1,6 +1,6 @@
+import json
 from contextlib import contextmanager
 from hashlib import sha256
-import json
 
 import psycopg
 from psycopg.pq import TransactionStatus

@@ -40,10 +40,9 @@ def atomic(method):
             owned = isinstance(self._source, str)
             conn = connect(self._source) if owned else self._source
             try:
-                with transaction(conn):
-                    with conn.cursor(row_factory=dict_row) as cur:
-                        self._cur = cur
-                        result = method(self, *args, **kwargs)
+                with transaction(conn), conn.cursor(row_factory=dict_row) as cur:
+                    self._cur = cur
+                    result = method(self, *args, **kwargs)
             finally:
                 self._cur = None
                 if owned:
@@ -57,9 +56,9 @@ def atomic(method):
 class GovernanceStoreMixin:
     @atomic
     def record_evidence(self, story_id: str, kind: str, passed: bool, summary: str, *,
-                        story_version: int = None, environment: str = 'local', exit_code: int = None,
-                        artifact_sha256: str = None, details: dict = None,
-                        recorded_by: str = None, correlation_id: str = None) -> dict:
+                        story_version: int | None = None, environment: str = 'local', exit_code: int | None = None,
+                        artifact_sha256: str | None = None, details: dict | None = None,
+                        recorded_by: str | None = None, correlation_id: str | None = None) -> dict:
         story = self._get('stories', story_id)
         if story['status'] == 'done':
             raise PermissionError('done_story_immutable')
@@ -76,7 +75,7 @@ class GovernanceStoreMixin:
     @atomic
     def record_delivery(self, story_id: str, repo: str, commit_sha: str, environment: str, *,
                         status: str = 'verified', evidence_ids: list = (),
-                        correlation_id: str = None, delivered_by: str = None) -> dict:
+                        correlation_id: str | None = None, delivered_by: str | None = None) -> dict:
         # Locking the story serializes retries across store instances and processes.
         story = self._get('stories', story_id)
         if story['status'] == 'done':
@@ -103,22 +102,24 @@ class GovernanceStoreMixin:
 
     @atomic
     def record_decision(self, program_code: str, title: str, rationale: str, *, alternatives: str = '',
-                        status: str = 'active', superseded_by: str = None, decided_by: str = None) -> dict:
+                        status: str = 'active', superseded_by: str | None = None, decided_by: str | None = None) -> dict:
         return self._insert('decisions', program_code=program_code, title=title, rationale=rationale,
             alternatives=alternatives, status=status, superseded_by=superseded_by, decided_by=decided_by)
 
     @atomic
     def sign_approval(self, program_code: str, artifact_kind: str, artifact_id: str,
-                      target_sha256: str = None, outcome: str = 'approved',
+                      target_sha256: str | None = None, outcome: str = 'approved',
                       verbatim_quote: str = '', signer_id: str = '', *, signature: str = '') -> dict:
         if not isinstance(verbatim_quote, str) or not verbatim_quote.strip():
             raise ValueError('verbatim_quote_required')
         if outcome not in ('approved', 'rejected'):
             raise ValueError('invalid_approval_outcome')
         server_sha = self._artifact_content_sha256(artifact_kind, artifact_id)
-        if target_sha256 is not None and target_sha256 != '':
-            if not isinstance(target_sha256, str) or target_sha256.lower() != server_sha:
-                raise ValueError('content_sha_mismatch')
+        if (
+            target_sha256 is not None and target_sha256 != ''
+            and (not isinstance(target_sha256, str) or target_sha256.lower() != server_sha)
+        ):
+            raise ValueError('content_sha_mismatch')
         artifact = self._get(APPROVAL_TABLES[artifact_kind], artifact_id)
         if artifact_kind == 'delivery':
             artifact = self._get('stories', artifact['story_id'])
@@ -133,8 +134,8 @@ class GovernanceStoreMixin:
 
     @atomic
     def request_review(self, story_id: str, target_sha: str, *,
-                       author_id: str = None,
-                       required_reviewer_family: str = None) -> dict:
+                       author_id: str | None = None,
+                       required_reviewer_family: str | None = None) -> dict:
         if not isinstance(target_sha, str) or not target_sha.strip():
             raise ValueError('target_sha_required')
         authors = self._all(
@@ -199,7 +200,7 @@ class GovernanceStoreMixin:
 
     @atomic
     def record_review_merge(self, review_id: str, merge_sha: str, *,
-                            current_target_sha: str, actor_id: str = None) -> dict:
+                            current_target_sha: str, actor_id: str | None = None) -> dict:
         if not isinstance(current_target_sha, str) or not current_target_sha.strip():
             raise ValueError('current_target_sha_required')
         if not isinstance(merge_sha, str) or not merge_sha.strip():
@@ -222,12 +223,12 @@ class GovernanceStoreMixin:
 
     @atomic
     def record_observation(self, delivery_id: str, kind: str, summary: str, *, severity: str = 'info',
-                           details: dict = None, recorded_by: str = None) -> dict:
+                           details: dict | None = None, recorded_by: str | None = None) -> dict:
         return self._insert('deployment_observations', delivery_id=delivery_id, kind=kind,
             summary=summary, severity=severity, details=details or {}, recorded_by=recorded_by)
 
     @atomic
-    def propose_feedback_story(self, observation_id: str, title: str, body: str, *, actor_id: str = None) -> dict:
+    def propose_feedback_story(self, observation_id: str, title: str, body: str, *, actor_id: str | None = None) -> dict:
         observation = self._get('deployment_observations', observation_id)
         if observation['proposed_story_id'] is not None:
             return self._get('stories', observation['proposed_story_id'])
@@ -241,7 +242,7 @@ class GovernanceStoreMixin:
     @atomic
     def po_remember(self, program_code: str, po_principal_id: str, entry_kind: str, content: str, *,
                     provenance: str = 'agent_summarized', privacy_tier: str = 'local_only',
-                    source_ref: str = '', supersedes_id: str = None) -> dict:
+                    source_ref: str = '', supersedes_id: str | None = None) -> dict:
         if supersedes_id is not None:
             previous = self._scope('po_memory', supersedes_id, program_code)
             if previous['po_principal_id'] != po_principal_id or previous['superseded_by'] is not None:

@@ -1,20 +1,22 @@
 """Authenticated HTTP action endpoint and MCP-compatible tool catalog."""
+import json
+import math
 from datetime import date, datetime
 from decimal import Decimal
 from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from inspect import Parameter, signature
 from ipaddress import ip_address
-import json
-import math
-from socket import getaddrinfo, SOCK_STREAM
+from socket import SOCK_STREAM, getaddrinfo
+from types import UnionType
+from typing import get_args
 from uuid import UUID
 
 from psycopg import IntegrityError
 
 from . import __version__
 from .mcp_http import handle_mcp_http, jsonrpc_error
-from .store import AgileStore, PRIVACY_RANK
+from .store import PRIVACY_RANK, AgileStore
 
 # Findings addressed: shared HTTP/MCP scope enforcement and caller-bound memory.
 # Direct dispatch remains a trusted in-process interface.
@@ -64,6 +66,14 @@ IDENTITY_FIELDS = (
 JSON_TYPES = {str: 'string', bool: 'boolean', int: 'integer', dict: 'object', list: 'array'}
 
 
+def _base_type(annotation):
+    if isinstance(annotation, UnionType):
+        non_none = [t for t in get_args(annotation) if t is not type(None)]
+        if len(non_none) == 1:
+            return non_none[0]
+    return annotation
+
+
 def _parameters(op):
     return {name: parameter for name, parameter in signature(
         getattr(AgileStore, op)).parameters.items() if name != 'self'}
@@ -74,7 +84,7 @@ def tool_catalog() -> list:
     for op in OPERATIONS:
         properties, required = {}, []
         for name, parameter in _parameters(op).items():
-            kind = JSON_TYPES[parameter.annotation]
+            kind = JSON_TYPES[_base_type(parameter.annotation)]
             field = {'type': [kind, 'null'] if parameter.default is None else kind}
             if parameter.default is Parameter.empty:
                 required.append(name)
@@ -92,7 +102,7 @@ def _validate_args(op, args):
     if not isinstance(op, str) or op not in OPERATIONS:
         raise ValueError('unknown_operation')
     if not isinstance(args, dict):
-        raise ValueError('args_must_be_object')
+        raise ValueError('args_must_be_object')  # noqa: TRY004
     parameters = _parameters(op)
     if any(name not in parameters for name in args):
         raise ValueError('unexpected_argument')
@@ -104,13 +114,15 @@ def _validate_args(op, args):
         value = args[name]
         if value is None and parameter.default is None:
             continue
-        expected = parameter.annotation
+        expected = _base_type(parameter.annotation)
         valid = isinstance(value, (list, tuple)) if expected is list else type(value) is expected
         if not valid:
             raise ValueError('invalid_argument_type')
-        if name in ('ordered_story_ids', 'story_ids', 'evidence_ids', 'labels'):
-            if any(not isinstance(item, str) for item in value):
-                raise ValueError('invalid_array_item')
+        if (
+            name in ('ordered_story_ids', 'story_ids', 'evidence_ids', 'labels')
+            and any(not isinstance(item, str) for item in value)
+        ):
+            raise ValueError('invalid_array_item')
 
 
 def _jsonable(value):
@@ -139,7 +151,7 @@ def dispatch_op(store: AgileStore, op: str, args: dict) -> dict:
 
 def validate_tokens(tokens):
     if not isinstance(tokens, dict):
-        raise ValueError('invalid_tokens')
+        raise ValueError('invalid_tokens')  # noqa: TRY004
     credentials = []
     for secret, entry in tokens.items():
         if not isinstance(secret, str) or not secret.strip():
@@ -207,7 +219,7 @@ def dispatch_authenticated(store, op, args, *, principal_id, scope):
         raise PermissionError('human_scope_required')
     _enforce_scope(op, scope)
     if not isinstance(args, dict):
-        raise ValueError('args_must_be_object')
+        raise ValueError('args_must_be_object')  # noqa: TRY004
     bound = dict(args)
     _bind_identity(op, bound, principal_id, scope)
     if op == 'po_recall':
@@ -226,9 +238,11 @@ def _bind_address(host, port, allow_non_loopback, tokens):
     addresses = getaddrinfo(host, port, type=SOCK_STREAM)
     if not addresses:
         raise ValueError('host_resolution_failed')
-    if any(not ip_address(address[4][0]).is_loopback for address in addresses):
-        if not allow_non_loopback or not tokens:
-            raise ValueError('non_loopback_requires_opt_in_and_tokens')
+    if (
+        any(not ip_address(address[4][0]).is_loopback for address in addresses)
+        and (not allow_non_loopback or not tokens)
+    ):
+        raise ValueError('non_loopback_requires_opt_in_and_tokens')
     family, _, _, _, sockaddr = addresses[0]
     return family, sockaddr
 
@@ -248,7 +262,7 @@ def _reject_constant(value):
 
 def _envelope(payload):
     if not isinstance(payload, dict):
-        raise ValueError('envelope_must_be_object')
+        raise ValueError('envelope_must_be_object')  # noqa: TRY004
     if set(payload) - {'schema_version', 'op', 'args', 'correlation_id'}:
         raise ValueError('unexpected_envelope_field')
     if type(payload.get('schema_version')) is not int or payload['schema_version'] != 1:
@@ -257,7 +271,7 @@ def _envelope(payload):
     if not isinstance(op, str) or op not in OPERATIONS:
         raise ValueError('unknown_operation')
     if not isinstance(args, dict):
-        raise ValueError('args_must_be_object')
+        raise ValueError('args_must_be_object')  # noqa: TRY004
     correlation = payload.get('correlation_id')
     if correlation is not None and not isinstance(correlation, str):
         raise ValueError('invalid_correlation_id')
@@ -314,7 +328,7 @@ def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
             except (PermissionError, ValueError, LookupError):
                 self._send(401, {'ok': False, 'error': 'unauthorized'})
                 return False
-            except Exception:
+            except Exception:  # noqa: BLE001
                 self._send(500, {'ok': False, 'error': 'internal_error'})
                 return False
             return True
@@ -416,7 +430,7 @@ def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
                 self._send(400, {'ok': False, 'error': 'invalid_request', 'correlation_id': correlation})
             except LookupError:
                 self._send(404, {'ok': False, 'error': 'not_found', 'correlation_id': correlation})
-            except Exception:
+            except Exception:  # noqa: BLE001
                 self._send(500, {'ok': False, 'error': 'internal_error', 'correlation_id': correlation})
 
     class Server(ThreadingHTTPServer):

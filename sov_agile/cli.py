@@ -3,10 +3,10 @@ import argparse
 import http.client
 import json
 import os
-from pathlib import Path
 import re
 import signal
 import sys
+from pathlib import Path
 from threading import Thread
 from urllib.parse import urlsplit
 
@@ -65,8 +65,8 @@ def _safe_exception_message(exc):
         for name in ('SOV_AGILE_DATABASE_URL', 'SOV_AGILE_TOKENS',
                      'SOV_AGILE_MCP_TOKEN'):
             safe_messages.update({
-                f'{name} must not be passed in environment; '
-                f'use {name}_FILE or CREDENTIALS_DIRECTORY',
+                (f'{name} must not be passed in environment; '
+                 f'use {name}_FILE or CREDENTIALS_DIRECTORY'),
                 f'missing secret file for {name}',
                 f'empty secret file for {name}',
             })
@@ -78,7 +78,7 @@ def _safe_exception_message(exc):
                 return 'secret file ' + reason
         if re.fullmatch(
                 r'insecure mode 0o[0-7]+ on secret file .*; require 0400 or 0600',
-                message, re.S):
+                message, re.DOTALL):
             return 'insecure mode on secret file; require 0400 or 0600'
         if message == 'secret file changed while opening':
             return message
@@ -166,7 +166,7 @@ def handle_mcp_message(url, message, *, token) -> dict | None:
         else:
             return _error(identifier, -32601, 'Method not found')
         return {'jsonrpc': '2.0', 'id': identifier, 'result': result}
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         _diagnostic('mcp_request_failed', exc)
         return _error(identifier, -32603, 'Internal error')
 
@@ -198,7 +198,7 @@ def _load_tokens(tokens_file=None):
 
 
 def _silence_stdout():
-    sink = open(os.devnull, 'w', encoding='utf-8')
+    sink = open(os.devnull, 'w', encoding='utf-8')  # noqa: SIM115
     try:
         descriptor = sys.stdout.fileno()
     except (AttributeError, OSError, ValueError):
@@ -244,7 +244,7 @@ def _expected_tables(directory):
     code = migrator._sql_code(sql)
     tables = set(re.findall(
         r'\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?'
-        r'(?:public\s*\.\s*)?([a-zA-Z_][a-zA-Z_0-9]*)\s*\(', code, re.I))
+        r'(?:public\s*\.\s*)?([a-zA-Z_][a-zA-Z_0-9]*)\s*\(', code, re.IGNORECASE))
     if not tables:
         raise ValueError('migration_table_declarations_missing')
     return {name.lower() for name in tables}
@@ -283,7 +283,7 @@ def _doctor(dsn, directory):
             report['missing_views'] = sorted({'feature_orphans'} - views)
             report['ok'] = (report['migrations']['pending'] == []
                             and not report['missing_tables'] and not report['missing_views'])
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         _diagnostic('doctor_check_failed', exc)
     if report['is_superuser']:
         _emit({'recommendation': 'Use a non-superuser runtime role.'}, sys.stderr)
@@ -387,6 +387,6 @@ def main(argv=None):
             verify_key_ref=options.verify_key_ref, active=not options.inactive)
         _emit(server._jsonable(result))
         return 0
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         _diagnostic('command_failed', exc, command=options.command)
         return 2 if options.command in ('serve', 'mcp') else 1

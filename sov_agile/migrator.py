@@ -1,10 +1,9 @@
+import re
 from hashlib import sha256
 from pathlib import Path
-import re
 
 from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
-
 
 # Finding: 706167696c65 is hexadecimal, not a decimal SQL literal.
 # Audit fixes: verify migration filenames and checksums; reject transaction control.
@@ -97,35 +96,34 @@ def migrate(conn, migrations_dir):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise RuntimeError('migration_requires_idle_connection')
     installed = []
-    with conn.transaction():
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
-            cur.execute('SELECT pg_advisory_xact_lock(%s)', (LOCK_KEY,))
-            cur.execute('''
-                CREATE TABLE IF NOT EXISTS schema_migrations (
-                    version INT PRIMARY KEY,
-                    filename TEXT NOT NULL,
-                    sha256 TEXT NOT NULL,
-                    applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
-                )
-            ''')
-            cur.execute('SELECT version, filename, sha256 FROM schema_migrations ORDER BY version')
-            applied = {row['version']: (row['filename'], row['sha256']) for row in cur.fetchall()}
-            _verify(migrations, applied)
-            for version, (filename, digest, sql) in migrations.items():
-                if version in applied:
-                    continue
-                if TX_CONTROL.search(_sql_code(sql)):
-                    raise ValueError('migration_tx_control_forbidden')
-                cur.execute(sql, prepare=False)
-                while cur.nextset():
-                    pass
-                cur.execute(
-                    'INSERT INTO schema_migrations (version, filename, sha256) VALUES (%s, %s, %s)',
-                    (version, filename, digest),
-                )
-                applied[version] = (filename, digest)
-                installed.append(version)
+    with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+        cur.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
+        cur.execute('SELECT pg_advisory_xact_lock(%s)', (LOCK_KEY,))
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INT PRIMARY KEY,
+                filename TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+        ''')
+        cur.execute('SELECT version, filename, sha256 FROM schema_migrations ORDER BY version')
+        applied = {row['version']: (row['filename'], row['sha256']) for row in cur.fetchall()}
+        _verify(migrations, applied)
+        for version, (filename, digest, sql) in migrations.items():
+            if version in applied:
+                continue
+            if TX_CONTROL.search(_sql_code(sql)):
+                raise ValueError('migration_tx_control_forbidden')
+            cur.execute(sql, prepare=False)
+            while cur.nextset():
+                pass
+            cur.execute(
+                'INSERT INTO schema_migrations (version, filename, sha256) VALUES (%s, %s, %s)',
+                (version, filename, digest),
+            )
+            applied[version] = (filename, digest)
+            installed.append(version)
     return {
         'applied': installed,
         'current_version': max(applied, default=0),
@@ -139,14 +137,13 @@ apply_migrations = migrate
 def migration_status(conn, migrations_dir):
     """Observe migration history without creating or modifying database objects."""
     migrations = _discover(migrations_dir)
-    with conn.transaction():
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("SELECT to_regclass('schema_migrations') AS relation")
-            applied = {}
-            if cur.fetchone()['relation'] is not None:
-                cur.execute('SELECT version, filename, sha256 FROM schema_migrations ORDER BY version')
-                applied = {row['version']: (row['filename'], row['sha256']) for row in cur.fetchall()}
-            _verify(migrations, applied)
+    with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT to_regclass('schema_migrations') AS relation")
+        applied = {}
+        if cur.fetchone()['relation'] is not None:
+            cur.execute('SELECT version, filename, sha256 FROM schema_migrations ORDER BY version')
+            applied = {row['version']: (row['filename'], row['sha256']) for row in cur.fetchall()}
+        _verify(migrations, applied)
     return {
         'applied': sorted(applied),
         'pending': [version for version in migrations if version not in applied],
