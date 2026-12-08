@@ -1,13 +1,11 @@
 """Transactional PostgreSQL repository for sov-agile."""
-from functools import wraps
 from threading import RLock
 from uuid import uuid4
 
 from psycopg import sql
-from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from .db import connect, sha256_canonical, transaction
+from .db import sha256_canonical
 from .spec_lint import lint_story_body
 from .store_governance import (
     APPROVAL_TABLES,
@@ -15,9 +13,16 @@ from .store_governance import (
     PRIVACY_RANK,
     STORY_TRANSITIONS,
     GovernanceStoreMixin,
-    _INVALIDATED,
     atomic,
 )
+
+__all__ = [
+    "APPROVAL_TABLES",
+    "ARTIFACT_FIELDS",
+    "PRIVACY_RANK",
+    "STORY_TRANSITIONS",
+    "AgileStore",
+]
 
 
 class AgileStore(GovernanceStoreMixin):
@@ -131,8 +136,8 @@ class AgileStore(GovernanceStoreMixin):
 
     @atomic
     def upsert_principal(self, id: str, kind: str, display_name: str, *,
-                         model_family: str = None, charter_commit_sha: str = None,
-                         verify_key_ref: str = None, active: bool = True) -> dict:
+                         model_family: str | None = None, charter_commit_sha: str | None = None,
+                         verify_key_ref: str | None = None, active: bool = True) -> dict:
         return self._one('''INSERT INTO principals
             (id, kind, display_name, model_family, charter_commit_sha, verify_key_ref, active)
             VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO UPDATE SET
@@ -145,7 +150,7 @@ class AgileStore(GovernanceStoreMixin):
 
     @atomic
     def upsert_program(self, code: str, title: str, *, description: str = '',
-                       owner_principal_id: str = None) -> dict:
+                       owner_principal_id: str | None = None) -> dict:
         return self._one('''INSERT INTO programs
             (code, title, description, owner_principal_id) VALUES (%s, %s, %s, %s)
             ON CONFLICT (code) DO UPDATE SET title = EXCLUDED.title,
@@ -159,34 +164,34 @@ class AgileStore(GovernanceStoreMixin):
 
     @atomic
     def create_vision(self, program_code: str, title: str, body: str, *,
-                      authored_by: str = None, rationale: str = '') -> dict:
+                      authored_by: str | None = None, rationale: str = '') -> dict:
         row = self._insert('visions', program_code=program_code, title=title, body=body)
         return self._version(row, authored_by, rationale)
 
     @atomic
     def revise_vision(self, vision_id: str, title: str, body: str, *,
-                      authored_by: str = None, rationale: str = '') -> dict:
+                      authored_by: str | None = None, rationale: str = '') -> dict:
         row = self._one('''UPDATE visions SET title = %s, body = %s,
             current_version = current_version + 1, updated_at = now()
             WHERE id = %s RETURNING *''', (title, body, vision_id))
         return self._version(row, authored_by, rationale)
 
     @atomic
-    def list_visions(self, program_code: str = None) -> list:
+    def list_visions(self, program_code: str | None = None) -> list:
         return self._all('''SELECT * FROM visions
             WHERE (%s::text IS NULL OR program_code = %s) ORDER BY created_at, id''',
             (program_code, program_code))
 
     @atomic
     def create_mvp(self, program_code: str, vision_id: str, title: str, *,
-                   vision_version: int = None, success_criteria: str = '') -> dict:
+                   vision_version: int | None = None, success_criteria: str = '') -> dict:
         vision = self._scope('visions', vision_id, program_code)
         version = vision['current_version'] if vision_version is None else vision_version
         return self._insert('mvps', program_code=program_code, vision_id=vision_id,
                             vision_version=version, title=title, success_criteria=success_criteria)
 
     @atomic
-    def list_mvps(self, program_code: str = None) -> list:
+    def list_mvps(self, program_code: str | None = None) -> list:
         return self._all('''SELECT * FROM mvps
             WHERE (%s::text IS NULL OR program_code = %s) ORDER BY created_at, id''',
             (program_code, program_code))
@@ -211,17 +216,17 @@ class AgileStore(GovernanceStoreMixin):
 
     @atomic
     def create_story(self, program_code: str, vision_id: str, title: str, body: str, *,
-                     mvp_id: str = None, parent_story_id: str = None, tier: str = 'now',
-                     labels: list = (), accountable_po_id: str = None,
-                     actor_id: str = None, correlation_id: str = None) -> dict:
+                     mvp_id: str | None = None, parent_story_id: str | None = None, tier: str = 'now',
+                     labels: list = (), accountable_po_id: str | None = None,
+                     actor_id: str | None = None, correlation_id: str | None = None) -> dict:
         return self._create_story(program_code, vision_id, title, body, actor_id,
             correlation_id, mvp_id=mvp_id, parent_story_id=parent_story_id,
             tier=tier, labels=list(labels), accountable_po_id=accountable_po_id)
 
     @atomic
-    def update_story(self, story_id: str, *, title: str = None, body: str = None,
-                     tier: str = None, labels: list = None, actor_id: str = None,
-                     correlation_id: str = None) -> dict:
+    def update_story(self, story_id: str, *, title: str | None = None, body: str | None = None,
+                     tier: str | None = None, labels: list | None = None, actor_id: str | None = None,
+                     correlation_id: str | None = None) -> dict:
         changes = {key: value for key, value in
                    (('title', title), ('body', body), ('tier', tier), ('labels', labels))
                    if value is not None}
@@ -249,8 +254,8 @@ class AgileStore(GovernanceStoreMixin):
         return row
 
     @atomic
-    def transition_story(self, story_id: str, new_status: str, *, actor_id: str = None,
-                         reason: str = '', correlation_id: str = None) -> dict:
+    def transition_story(self, story_id: str, new_status: str, *, actor_id: str | None = None,
+                         reason: str = '', correlation_id: str | None = None) -> dict:
         old = self._get('stories', story_id)
         if not isinstance(new_status, str) or new_status not in STORY_TRANSITIONS.get(old['status'], set()):
             raise ValueError('invalid_story_transition')
@@ -310,8 +315,8 @@ class AgileStore(GovernanceStoreMixin):
         return result
 
     @atomic
-    def query_backlog(self, *, program_code: str = None, status: str = None,
-                      tier: str = None, search_text: str = None,
+    def query_backlog(self, *, program_code: str | None = None, status: str | None = None,
+                      tier: str | None = None, search_text: str | None = None,
                       include_orphans: bool = False) -> list:
         source = 'stories s LEFT JOIN feature_orphans o ON o.id = s.id' if include_orphans else 'stories s'
         projection = 's.*, (o.id IS NOT NULL) AS is_orphan' if include_orphans else 's.*'
@@ -327,7 +332,7 @@ class AgileStore(GovernanceStoreMixin):
         return self._all(f'SELECT {projection} FROM {source} WHERE {where} ORDER BY s.rank, s.id', values)
 
     @atomic
-    def plan_sprint(self, program_code: str, goal: str, story_ids: list, *, budget: dict = None) -> dict:
+    def plan_sprint(self, program_code: str, goal: str, story_ids: list, *, budget: dict | None = None) -> dict:
         if len(set(story_ids)) != len(story_ids):
             raise ValueError('duplicate_story_ids')
         for identifier in sorted(story_ids):
@@ -339,7 +344,7 @@ class AgileStore(GovernanceStoreMixin):
         return sprint
 
     @atomic
-    def list_sprints(self, program_code: str = None) -> list:
+    def list_sprints(self, program_code: str | None = None) -> list:
         return self._all('''SELECT * FROM sprints
             WHERE (%s::text IS NULL OR program_code = %s) ORDER BY created_at, id''',
             (program_code, program_code))
