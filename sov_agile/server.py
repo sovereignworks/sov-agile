@@ -47,7 +47,7 @@ SCOPE_OPS = {
     'po': READ_OPS | frozenset((
         'upsert_program', 'create_vision', 'revise_vision', 'create_mvp',
         'create_story', 'update_story', 'rank_stories', 'plan_sprint',
-        'start_sprint', 'pause_sprint', 'resume_sprint', 'close_sprint', 'record_decision',
+        'pause_sprint', 'close_sprint', 'record_decision',
         'propose_feedback_story', 'po_remember', 'po_recall',
     )),
     'human': frozenset(OPERATIONS),
@@ -83,12 +83,16 @@ def tool_catalog() -> list:
     tools = []
     for op in OPERATIONS:
         properties, required = {}, []
+        auto_bound = set(IDENTITY_FIELDS)
+        if op in ('po_remember', 'po_recall'):
+            auto_bound.add('po_principal_id')
         for name, parameter in _parameters(op).items():
             kind = JSON_TYPES[_base_type(parameter.annotation)]
-            field = {'type': [kind, 'null'] if parameter.default is None else kind}
-            if parameter.default is Parameter.empty:
+            is_auto = name in auto_bound
+            field = {'type': [kind, 'null'] if (parameter.default is None or is_auto) else kind}
+            if parameter.default is Parameter.empty and not is_auto:
                 required.append(name)
-            else:
+            elif parameter.default is not Parameter.empty:
                 field['default'] = parameter.default
             properties[name] = field
         tools.append({'name': op, 'description': op.replace('_', ' '), 'inputSchema': {
