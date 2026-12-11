@@ -266,6 +266,11 @@ class TestAgilePg17Parity(unittest.TestCase):
         merged = self.store.record_review_merge(fresh['id'], 'merge-sha', current_target_sha='sha-target-1', actor_id='mark')
         self.assertEqual(merged['status'], 'merged')
         self.assertEqual(merged['merge_sha'], 'merge-sha')
+        with self.assertRaises(ValueError):
+            self.store.record_review_merge(fresh['id'], 'merge-sha-2', current_target_sha='sha-stale', actor_id='mark')
+        hist = self.store.story_history(story['id'])
+        fresh_after = next(r for r in hist['reviews'] if r['id'] == fresh['id'])
+        self.assertEqual(fresh_after['status'], 'merged')
 
     def test_post_deploy_observation_to_feedback_story(self):
         s = self.store

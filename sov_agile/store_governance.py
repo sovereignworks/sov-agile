@@ -174,9 +174,9 @@ class GovernanceStoreMixin:
         review = self._get('review_requests', review_id)
         self._reviewer(review, reviewer_id)
         rows = self._all('''UPDATE review_requests SET status = 'claimed', claimed_by = %s,
-            claim_expires_at = now() + %s * interval '1 minute', updated_at = now()
+            claim_expires_at = clock_timestamp() + %s * interval '1 minute', updated_at = clock_timestamp()
             WHERE id = %s AND status IN ('open', 'claimed')
-            AND (status = 'open' OR claim_expires_at < now()) RETURNING *''',
+            AND (status = 'open' OR claim_expires_at < clock_timestamp()) RETURNING *''',
             (reviewer_id, lease_minutes, review_id))
         if not rows:
             raise ValueError('review_unavailable')
@@ -190,9 +190,9 @@ class GovernanceStoreMixin:
         if verdict not in ('approved', 'changes_requested'):
             raise ValueError('invalid_review_verdict')
         rows = self._all('''UPDATE review_requests SET status = %s, verdict_family = %s,
-            verdict_summary = %s, findings = %s, claim_expires_at = NULL, updated_at = now()
+            verdict_summary = %s, findings = %s, claim_expires_at = NULL, updated_at = clock_timestamp()
             WHERE id = %s AND status = 'claimed' AND claimed_by = %s
-            AND claim_expires_at > now() RETURNING *''',
+            AND claim_expires_at > clock_timestamp() RETURNING *''',
             (verdict, family, summary, Jsonb(list(findings)), review_id, reviewer_id))
         if not rows:
             raise PermissionError('active_review_claim_required')
@@ -214,12 +214,12 @@ class GovernanceStoreMixin:
         review = self._get('review_requests', review_id)
         if actor['kind'] == 'agent' and actor['model_family'] == review['author_family']:
             raise PermissionError('same_family_merge_forbidden')
-        if current_target_sha != review['target_sha']:
-            self._cur.execute("UPDATE review_requests SET status = 'invalidated', claim_expires_at = NULL, updated_at = now() WHERE id = %s", (review_id,))
-            return _INVALIDATED
         if review['status'] != 'approved':
             raise ValueError('approved_review_required')
-        return self._one("UPDATE review_requests SET status = 'merged', merge_sha = %s, updated_at = now() WHERE id = %s RETURNING *", (merge_sha, review_id))
+        if current_target_sha != review['target_sha']:
+            self._cur.execute("UPDATE review_requests SET status = 'invalidated', claim_expires_at = NULL, updated_at = clock_timestamp() WHERE id = %s", (review_id,))
+            return _INVALIDATED
+        return self._one("UPDATE review_requests SET status = 'merged', merge_sha = %s, updated_at = clock_timestamp() WHERE id = %s RETURNING *", (merge_sha, review_id))
 
     @atomic
     def record_observation(self, delivery_id: str, kind: str, summary: str, *, severity: str = 'info',
