@@ -50,9 +50,12 @@ class _FakeStore(AgileStore):
 
 class SingleActiveSprintTests(unittest.TestCase):
     def test_migration_0002_declares_unique_partial_active_sprint_index(self) -> None:
-        mig = Path(__file__).resolve().parents[1] / "migrations" / "0002_one_active_sprint_per_program.sql"
-        self.assertTrue(mig.is_file(), "missing migration 0002_one_active_sprint_per_program.sql")
-        sql = mig.read_text(encoding="utf-8")
+        from sov_agile.migrator import _discover
+
+        migs = _discover(Path(__file__).resolve().parents[1] / "migrations")
+        self.assertIn(2, migs)
+        filename, _digest, sql = migs[2]
+        self.assertEqual(filename, "0002_one_active_sprint_per_program.sql")
         self.assertIn("CREATE UNIQUE INDEX", sql)
         self.assertIn("ON sprints (program_code)", sql)
         self.assertIn("WHERE status = 'active'", sql)
