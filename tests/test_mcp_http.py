@@ -309,8 +309,9 @@ class TestMcpHttpEndpoint(unittest.TestCase):
         sp2 = json.loads(body["result"]["content"][0]["text"])["result"]
         status, _, _ = self._call(self.po_tok, "pause_sprint", {"sprint_id": sp2["id"], "reason": "hold"})
         self.assertEqual(status, 200)
-        status, _, _ = self._call(self.mark_tok, "resume_sprint", {"sprint_id": sp2["id"], "reason": "go"})
-        self.assertEqual(status, 400)
+        status, _, err_body = self._call(self.mark_tok, "resume_sprint", {"sprint_id": sp2["id"], "reason": "go"})
+        self.assertEqual(status, 200)
+        self.assertTrue(err_body["result"].get("isError"))
         status, _, _ = self._call(self.mark_tok, "close_sprint", {"sprint_id": sprint["id"]})
         self.assertEqual(status, 200)
         status, _, body = self._call(self.mark_tok, "resume_sprint", {"sprint_id": sp2["id"], "reason": "go"})

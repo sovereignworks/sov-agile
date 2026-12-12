@@ -99,7 +99,7 @@ class SingleActiveSprintTests(unittest.TestCase):
 
         store = AgileStore(dsn)
         prog = f"S1_{uuid.uuid4().hex[:8].upper()}"
-        store.upsert_program(prog, "Single Active Test", repo=f"sovereignworks/{prog.lower()}")
+        store.upsert_program(prog, "Single Active Test")
         sp1 = store.plan_sprint(prog, "Sprint 1", [])
         sp2 = store.plan_sprint(prog, "Sprint 2", [])
         started = store.start_sprint(sp1["id"])
