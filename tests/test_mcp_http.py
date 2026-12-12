@@ -301,13 +301,17 @@ class TestMcpHttpEndpoint(unittest.TestCase):
         self.assertEqual(resumed["status"], "active")
         self.assertIsNotNone(resumed["started_at"])
 
-        # Planned -> paused -> resumed must also set started_at
+        # Planned -> paused -> resumed is blocked while Sprint 1 is active, then succeeds once Sprint 1 closes
         status, _, body = self._call(self.po_tok, "plan_sprint", {
             "program_code": self.program, "goal": "Sprint 2", "story_ids": [good_story["id"]],
         })
         self.assertEqual(status, 200)
         sp2 = json.loads(body["result"]["content"][0]["text"])["result"]
         status, _, _ = self._call(self.po_tok, "pause_sprint", {"sprint_id": sp2["id"], "reason": "hold"})
+        self.assertEqual(status, 200)
+        status, _, _ = self._call(self.mark_tok, "resume_sprint", {"sprint_id": sp2["id"], "reason": "go"})
+        self.assertEqual(status, 400)
+        status, _, _ = self._call(self.mark_tok, "close_sprint", {"sprint_id": sprint["id"]})
         self.assertEqual(status, 200)
         status, _, body = self._call(self.mark_tok, "resume_sprint", {"sprint_id": sp2["id"], "reason": "go"})
         self.assertEqual(status, 200)

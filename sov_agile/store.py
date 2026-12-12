@@ -372,11 +372,11 @@ class AgileStore(GovernanceStoreMixin):
         if row['status'] not in (expected if isinstance(expected, tuple) else (expected,)):
             raise ValueError('invalid_sprint_transition')
         if status == 'active':
-            other = self._one(
+            other = self._all(
                 "SELECT id FROM sprints WHERE program_code = %s AND status = 'active' AND id <> %s LIMIT 1",
                 (row['program_code'], sprint_id),
             )
-            if other is not None:
+            if other:
                 raise ValueError('program_already_has_active_sprint')
             return self._one("UPDATE sprints SET status = 'active', started_at = COALESCE(started_at, now()) WHERE id = %s RETURNING *", (sprint_id,))
         return self._one('UPDATE sprints SET status = %s WHERE id = %s RETURNING *',
