@@ -170,7 +170,7 @@ def handle_mcp_http(store, payload, *, principal_id, scope: str) -> tuple[int, d
         try:
             if principal_id is None:
                 server._enforce_scope(op, 'reader')
-                if op == 'po_recall':
+                if op in ('po_recall', 'list_handoffs'):
                     raise PermissionError('authenticated_principal_required')
                 result = server.dispatch_op(store, op, args)
             else:

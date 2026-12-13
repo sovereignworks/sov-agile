@@ -319,13 +319,14 @@ class GovernanceStoreMixin:
             raise ValueError('invalid_limit')
         if status is not None and status not in ('open', 'acked', 'replied', 'closed'):
             raise ValueError('invalid_handoff_status')
+        if not actor_id or not actor_id.strip():
+            raise PermissionError('authenticated_principal_required')
         clauses = ['TRUE']
         params: list = []
-        if actor_id is not None:
-            kind = self._lookup_principal_kind(actor_id)
-            if kind not in ('human', 'po'):
-                clauses.append("(recipient = %s OR recipient = 'all' OR sender_id = %s)")
-                params.extend((actor_id, actor_id))
+        kind = self._lookup_principal_kind(actor_id)
+        if kind not in ('human', 'po'):
+            clauses.append("(recipient = %s OR recipient = 'all' OR sender_id = %s)")
+            params.extend((actor_id, actor_id))
         if recipient is not None:
             clauses.append('recipient = %s')
             params.append(recipient.strip().lower())

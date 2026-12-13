@@ -418,7 +418,7 @@ def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
                 op, args, correlation = _envelope(payload)
                 if self.principal_id is None:
                     _enforce_scope(op, 'reader')
-                    if op == 'po_recall':
+                    if op in ('po_recall', 'list_handoffs'):
                         raise PermissionError('authenticated_principal_required')
                     result = dispatch_op(store, op, args)
                 else:

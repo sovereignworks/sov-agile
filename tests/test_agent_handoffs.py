@@ -157,3 +157,41 @@ class TestAgentHandoffs(unittest.TestCase):
         self.assertEqual(st, 200)
         brows = json.loads(body["result"]["content"][0]["text"])["result"]
         self.assertEqual(len(brows), 1)
+
+        # 8. Unauthenticated callers cannot enumerate handoffs over /mcp or /v1/rpc (403)
+        unauth_srv = create_server(
+            AgileStore(DSN), {}, host="127.0.0.1", port=0, allow_unauthenticated=True
+        )
+        uport = unauth_srv.server_address[1]
+        threading.Thread(target=unauth_srv.serve_forever, daemon=True).start()
+        self.addCleanup(unauth_srv.server_close)
+        self.addCleanup(unauth_srv.shutdown)
+
+        for path, payload in (
+            (
+                "/mcp",
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {"name": "list_handoffs", "arguments": {}},
+                },
+            ),
+            (
+                "/v1/rpc",
+                {"schema_version": 1, "op": "list_handoffs", "args": {}},
+            ),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", uport, timeout=10)
+            try:
+                conn.request(
+                    "POST",
+                    path,
+                    body=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Accept": "application/json"},
+                )
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403, f"unauthenticated {path} list_handoffs must 403")
+            finally:
+                conn.close()
