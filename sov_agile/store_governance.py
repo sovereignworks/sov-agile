@@ -2,6 +2,7 @@
 from functools import wraps
 
 from psycopg.rows import dict_row
+from datetime import datetime
 from psycopg.types.json import Jsonb
 
 from .db import connect, transaction
@@ -367,6 +368,84 @@ class GovernanceStoreMixin:
             raise PermissionError('handoff_reply_forbidden')
         return self._one(
             'UPDATE agent_handoffs SET status = %s, reply_text = %s, replied_by = %s, '
-            'updated_at = now() WHERE id = %s RETURNING *',
+            "updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond') "
+            'WHERE id = %s RETURNING *',
             (status, reply_text.strip(), actor_id, handoff_id),
         )
+
+    @staticmethod
+    def _parse_cursor_ts(raw: str) -> datetime:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError('invalid_since_updated_at')
+        try:
+            dt = datetime.fromisoformat(raw.strip())
+        except ValueError:
+            raise ValueError('invalid_since_updated_at') from None
+        if dt.tzinfo is None:
+            raise ValueError('invalid_since_updated_at')
+        return dt
+
+    @atomic
+    def list_handoff_changes(
+        self,
+        *,
+        since_updated_at: str | None = None,
+        after_id: str | None = None,
+        include_broadcasts: bool = True,
+        exclude_self_actions: bool = False,
+        limit: int = 50,
+        actor_id: str | None = None,
+    ) -> dict:
+        """Return paginated handoff creations and updates ordered ascending by (updated_at, id)."""
+        if type(limit) is not int or limit < 1 or limit > 200:
+            raise ValueError('invalid_limit')
+        if type(include_broadcasts) is not bool or type(exclude_self_actions) is not bool:
+            raise ValueError('invalid_boolean_flag')
+        if not actor_id or not actor_id.strip():
+            raise PermissionError('authenticated_principal_required')
+        if after_id is not None and since_updated_at is None:
+            raise ValueError('after_id_requires_since_updated_at')
+        clean_after_id: str | None = None
+        if after_id is not None:
+            if not isinstance(after_id, str) or not after_id.strip():
+                raise ValueError('invalid_after_id')
+            clean_after_id = after_id.strip()
+        since_dt = self._parse_cursor_ts(since_updated_at) if since_updated_at is not None else None
+
+        clauses = ['TRUE']
+        params: list = []
+        kind = self._lookup_principal_kind(actor_id)
+        if kind != 'human':
+            if include_broadcasts:
+                clauses.append("(recipient = %s OR recipient = 'all' OR sender_id = %s)")
+            else:
+                clauses.append('(recipient = %s OR sender_id = %s)')
+            params.extend((actor_id, actor_id))
+        elif not include_broadcasts:
+            clauses.append("recipient <> 'all'")
+        if exclude_self_actions:
+            clauses.append('COALESCE(replied_by, sender_id) <> %s')
+            params.append(actor_id)
+        if since_dt is not None and clean_after_id is not None:
+            clauses.append('(updated_at, id) > (%s, %s)')
+            params.extend((since_dt, clean_after_id))
+        elif since_dt is not None:
+            clauses.append('updated_at > %s')
+            params.append(since_dt)
+
+        params.append(limit + 1)
+        rows = self._all(
+            f"SELECT * FROM agent_handoffs WHERE {' AND '.join(clauses)} "
+            'ORDER BY updated_at ASC, id ASC LIMIT %s',
+            tuple(params),
+        )
+        has_more = len(rows) > limit
+        items = rows[:limit]
+        if items:
+            last = items[-1]
+            next_cursor = {'since_updated_at': last['updated_at'].isoformat(), 'after_id': last['id']}
+        elif since_dt is not None:
+            next_cursor = {'since_updated_at': since_dt.isoformat(), 'after_id': clean_after_id}
+        else:
+            next_cursor = None
+        return {'items': items, 'has_more': has_more, 'next_cursor': next_cursor}

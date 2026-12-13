@@ -1,0 +1,208 @@
+"""Observation-only Agent Inbox doorbell poller (100% Python 3.12 stdlib, zero LLM calls).
+
+Polls sov-agile's `list_handoff_changes` using a durable (updated_at, id) cursor,
+tracks separate `observed`, `queued`, and `confirmed` states, ignores self-actions
+and broadcasts, and optionally invokes a fixed local notification command with
+structured metadata env vars (never interpolating untrusted message text).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _validate_url(raw_url: str) -> str:
+    parsed = urllib.parse.urlsplit(raw_url.strip())
+    host = (parsed.hostname or '').lower()
+    if parsed.scheme == 'http' and host in ('127.0.0.1', 'localhost', '::1'):
+        return raw_url.strip().rstrip('/')
+    if parsed.scheme == 'https' and host.endswith('.ts.net'):
+        return raw_url.strip().rstrip('/')
+    raise PermissionError('agile_url_must_be_loopback_or_ts_net')
+
+
+def _default_state() -> dict[str, Any]:
+    return {'schema_version': 1, 'cursor': None, 'observed': {}, 'queued': {}, 'confirmed': {}}
+
+
+def load_state(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return _default_state()
+    raw = json.loads(path.read_text(encoding='utf-8'))
+    base = _default_state()
+    if isinstance(raw, dict):
+        for key in ('cursor', 'observed', 'queued', 'confirmed'):
+            if key in raw and raw[key] is not None:
+                base[key] = raw[key]
+    return base
+
+
+def save_state(path: Path, state: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, (json.dumps(state, indent=2, sort_keys=True) + '\n').encode('utf-8'))
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def _rpc_changes(base_url: str, token: str, cursor: dict[str, Any] | None, limit: int = 50) -> dict[str, Any]:
+    args: dict[str, Any] = {
+        'include_broadcasts': False,
+        'exclude_self_actions': True,
+        'limit': limit,
+    }
+    if isinstance(cursor, dict) and cursor.get('since_updated_at'):
+        args['since_updated_at'] = str(cursor['since_updated_at'])
+        if cursor.get('after_id'):
+            args['after_id'] = str(cursor['after_id'])
+    payload = json.dumps({'schema_version': 1, 'op': 'list_handoff_changes', 'args': args}).encode('utf-8')
+    req = urllib.request.Request(
+        f'{base_url}/v1/rpc',
+        data=payload,
+        headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {token}'},
+        method='POST',
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:  # noqa: S310 - validated loopback/ts.net URL
+        body = json.loads(resp.read().decode('utf-8'))
+    if not body.get('ok'):
+        raise RuntimeError(f"rpc_error:{body.get('error', 'unknown')}")
+    return body['result']
+
+
+def _event_key(item: dict[str, Any]) -> str:
+    return f"{item['id']}@{item['updated_at']}"
+
+
+def _safe_metadata(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        'id': str(item.get('id') or ''),
+        'sender_id': str(item.get('sender_id') or ''),
+        'recipient': str(item.get('recipient') or ''),
+        'replied_by': str(item.get('replied_by') or ''),
+        'status': str(item.get('status') or ''),
+        'ref_id': str(item.get('ref_id') or ''),
+        'updated_at': str(item.get('updated_at') or ''),
+        'observed_at': _utc_now(),
+    }
+
+
+def _run_notify_cmd(cmd: list[str], meta: dict[str, Any]) -> int:
+    env = os.environ.copy()
+    env.update({
+        'SOV_HANDOFF_ID': meta['id'],
+        'SOV_HANDOFF_SENDER': meta['sender_id'],
+        'SOV_HANDOFF_RECIPIENT': meta['recipient'],
+        'SOV_HANDOFF_REPLIED_BY': meta['replied_by'],
+        'SOV_HANDOFF_STATUS': meta['status'],
+        'SOV_HANDOFF_REF_ID': meta['ref_id'],
+        'SOV_HANDOFF_UPDATED_AT': meta['updated_at'],
+    })
+    proc = subprocess.run(cmd, env=env, shell=False, capture_output=True, text=True, timeout=30, check=False)
+    return int(proc.returncode)
+
+
+def poll_once(
+    base_url: str,
+    token: str,
+    state_path: Path,
+    *,
+    notify_cmd: list[str] | None = None,
+    notifier: Callable[[dict[str, Any]], int] | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Drain all new/updated handoff changes into observed -> queued state safely."""
+    url = _validate_url(base_url)
+    state = load_state(state_path)
+    newly_observed: list[str] = []
+    newly_queued: list[str] = []
+    notify_fn = notifier or ((lambda meta: _run_notify_cmd(notify_cmd, meta)) if notify_cmd else None)
+
+    while True:
+        page = _rpc_changes(url, token, state.get('cursor'), limit=limit)
+        items = page.get('items') or []
+        for item in items:
+            key = _event_key(item)
+            if key not in state['observed']:
+                state['observed'][key] = _safe_metadata(item)
+                newly_observed.append(key)
+        if page.get('next_cursor') is not None:
+            state['cursor'] = page['next_cursor']
+        save_state(state_path, state)
+        if not page.get('has_more'):
+            break
+
+    if notify_fn is not None:
+        for key, meta in list(state['observed'].items()):
+            if key in state['queued'] or key in state['confirmed']:
+                continue
+            rc = notify_fn(meta)
+            if rc == 0:
+                state['queued'][key] = {'queued_at': _utc_now(), 'notify_rc': rc}
+                newly_queued.append(key)
+                save_state(state_path, state)
+
+    return {'observed': newly_observed, 'queued': newly_queued, 'cursor': state['cursor']}
+
+
+def confirm_event(state_path: Path, event_key: str) -> dict[str, Any]:
+    """Mark an observed/queued handoff event as confirmed by the receiving session."""
+    state = load_state(state_path)
+    if event_key not in state['observed']:
+        raise KeyError(f'unknown_event_key:{event_key}')
+    state['confirmed'][event_key] = {'confirmed_at': _utc_now()}
+    save_state(state_path, state)
+    return {'confirmed': event_key}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='Observation-only sov-agile Agent Inbox doorbell poller')
+    parser.add_argument('--url', required=True, help='sov-agile base URL (loopback http or *.ts.net https)')
+    parser.add_argument('--token-file', required=True, type=Path, help='Principal token file')
+    parser.add_argument('--state-file', required=True, type=Path, help='Durable JSON state path')
+    parser.add_argument('--interval', type=float, default=15.0)
+    parser.add_argument('--max-backoff', type=float, default=300.0)
+    parser.add_argument('--once', action='store_true')
+    parser.add_argument('--confirm', default='', help='Confirm one observed <id>@<updated_at> event key and exit')
+    parser.add_argument('--notify-cmd', nargs=argparse.REMAINDER, default=[])
+    args = parser.parse_args(argv)
+    if args.confirm:
+        print(json.dumps(confirm_event(args.state_file, args.confirm.strip())))
+        return 0
+    token = args.token_file.read_text(encoding='utf-8').strip()
+    if not token:
+        raise SystemExit('token_file_empty')
+    notify_cmd = [c for c in (args.notify_cmd or []) if c != '--']
+    failures = 0
+    while True:
+        try:
+            res = poll_once(args.url, token, args.state_file, notify_cmd=notify_cmd or None)
+            failures = 0
+            if res['observed'] or res['queued']:
+                print(json.dumps(res), flush=True)
+        except (urllib.error.URLError, RuntimeError, OSError) as exc:
+            failures += 1
+            print(json.dumps({'warning': 'poll_failed', 'failures': failures, 'detail': str(exc)}), flush=True)
+        if args.once:
+            return 0 if failures == 0 else 1
+        delay = min(float(args.max_backoff), max(1.0, float(args.interval)) * (2 ** min(failures, 6)))
+        time.sleep(delay)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

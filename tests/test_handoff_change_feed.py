@@ -1,0 +1,221 @@
+"""Real PG17 + HTTP + MCP + observation-only doorbell tests for Agent Inbox change feed."""
+import http.client
+import json
+import os
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from uuid import uuid4
+
+from sov_agile import db, migrator
+from sov_agile.cli import DEFAULT_MIGRATIONS
+from sov_agile.doorbell import confirm_event, load_state, poll_once
+from sov_agile.server import create_server
+from sov_agile.store import AgileStore
+
+DSN = os.environ.get("SOV_AGILE_TEST_DSN")
+
+
+@unittest.skipUnless(DSN, "SOV_AGILE_TEST_DSN is not set")
+class TestHandoffChangeFeedAndDoorbell(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with db.connect(DSN) as conn:
+            row = conn.execute("SELECT to_regclass('public.principals') AS reg").fetchone()
+            conn.commit()
+            has_principals = bool(row and row["reg"])
+            if not has_principals or (DEFAULT_MIGRATIONS / "0003_agent_handoffs_changes_idx.sql").is_file():
+                migrator.migrate(conn, DEFAULT_MIGRATIONS)
+
+    def setUp(self):
+        sfx = uuid4().hex[:8]
+        self.sfx = sfx
+        self.mark = f"mark-{sfx}"
+        self.neon = f"neon-{sfx}"
+        self.helm = f"Helm-{sfx}"
+        self.other = f"other-{sfx}"
+        self.tokens = {
+            f"tok-mark-{sfx}": {"principal": self.mark, "scope": "human"},
+            f"tok-neon-{sfx}": {"principal": self.neon, "scope": "factory"},
+            f"tok-helm-{sfx}": {"principal": self.helm, "scope": "factory"},
+            f"tok-other-{sfx}": {"principal": self.other, "scope": "factory"},
+        }
+        self.mark_tok, self.neon_tok, self.helm_tok, self.other_tok = self.tokens.keys()
+        self.store = AgileStore(DSN)
+        self.store.upsert_principal(self.mark, "human", "Mark")
+        self.store.upsert_principal(self.neon, "agent", "Neon", model_family="google")
+        self.store.upsert_principal(self.helm, "service", "Helm")
+        self.store.upsert_principal(self.other, "agent", "Other", model_family="openai")
+        self.srv = create_server(self.store, self.tokens, host="127.0.0.1", port=0)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+
+    def _rpc(self, token, op, args):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {"Content-Type": "application/json"}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        payload = json.dumps({"schema_version": 1, "op": op, "args": args}).encode("utf-8")
+        try:
+            conn.request("POST", "/v1/rpc", body=payload, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+        finally:
+            conn.close()
+
+    def _mcp(self, token, name, arguments):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        payload = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }).encode("utf-8")
+        try:
+            conn.request("POST", "/mcp", body=payload, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+        finally:
+            conn.close()
+
+    def test_change_feed_pagination_tiebreak_reply_updates_and_isolation(self):
+        ref = f"cf-{self.sfx}"
+        # 1. Seed 2 direct handoffs (neon -> Helm) + 1 broadcast (neon -> all)
+        st, r1 = self._rpc(self.neon_tok, "post_handoff", {
+            "recipient": self.helm, "topic": "First", "body": "One", "ref_id": ref,
+        })
+        self.assertEqual(st, 200)
+        h1 = r1["result"]
+        st, r2 = self._rpc(self.neon_tok, "post_handoff", {
+            "recipient": self.helm, "topic": "Second", "body": "Two", "ref_id": ref,
+        })
+        self.assertEqual(st, 200)
+        h2 = r2["result"]
+        st, rb = self._rpc(self.neon_tok, "post_handoff", {
+            "recipient": "all", "topic": "Broadcast", "body": "All", "ref_id": ref,
+        })
+        self.assertEqual(st, 200)
+        hb = rb["result"]
+
+        # Force identical updated_at on h1 & h2 to prove (updated_at, id) tiebreak pagination
+        with db.connect(DSN) as conn:
+            conn.execute(
+                "UPDATE agent_handoffs SET updated_at = %s WHERE id IN (%s, %s)",
+                (h1["updated_at"], h1["id"], h2["id"]),
+            )
+            conn.commit()
+
+        # 2. Helm paginates with limit=1, include_broadcasts=False, exclude_self_actions=True
+        seen_ids = []
+        cursor = None
+        for _ in range(5):
+            args = {"include_broadcasts": False, "exclude_self_actions": True, "limit": 1}
+            if cursor:
+                args["since_updated_at"] = cursor["since_updated_at"]
+                args["after_id"] = cursor["after_id"]
+            st, page_resp = self._rpc(self.helm_tok, "list_handoff_changes", args)
+            self.assertEqual(st, 200, page_resp)
+            res = page_resp["result"]
+            seen_ids.extend(item["id"] for item in res["items"])
+            cursor = res["next_cursor"]
+            if not res["has_more"]:
+                break
+        self.assertEqual(seen_ids, sorted([h1["id"], h2["id"]]))
+        self.assertNotIn(hb["id"], seen_ids)
+
+        # 3. Other cannot snoop private neon->Helm changes
+        st, other_resp = self._rpc(self.other_tok, "list_handoff_changes", {
+            "include_broadcasts": False, "exclude_self_actions": True,
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(other_resp["result"]["items"], [])
+
+        # 4. Neon excludes its own initial sends (exclude_self_actions=True) -> empty
+        st, neon_empty = self._rpc(self.neon_tok, "list_handoff_changes", {
+            "include_broadcasts": False, "exclude_self_actions": True,
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(neon_empty["result"]["items"], [])
+
+        # 5. Helm replies to h1 -> updated_at strictly advances; Neon now sees h1 via MCP!
+        st, rep = self._rpc(self.helm_tok, "reply_handoff", {
+            "handoff_id": h1["id"], "reply_text": "Acked by Helm", "status": "replied",
+        })
+        self.assertEqual(st, 200)
+        self.assertGreater(rep["result"]["updated_at"], h1["updated_at"])
+
+        st, mcp_resp = self._mcp(self.neon_tok, "list_handoff_changes", {
+            "include_broadcasts": False, "exclude_self_actions": True,
+        })
+        self.assertEqual(st, 200)
+        self.assertIn("result", mcp_resp)
+        self.assertFalse(mcp_resp["result"].get("isError"), mcp_resp)
+        parsed = json.loads(mcp_resp["result"]["content"][0]["text"])["result"]
+        self.assertEqual([i["id"] for i in parsed["items"]], [h1["id"]])
+        self.assertEqual(parsed["items"][0]["replied_by"], self.helm)
+
+        # 6. Validation & fail-closed unauthenticated rejection (403 on both /v1/rpc and /mcp)
+        st, _ = self._rpc(self.helm_tok, "list_handoff_changes", {"after_id": h1["id"]})
+        self.assertEqual(st, 400)
+        st, _ = self._rpc(self.helm_tok, "list_handoff_changes", {"since_updated_at": "2026-12-13T15:00:00"})
+        self.assertEqual(st, 400)
+
+        unauth_srv = create_server(self.store, {}, host="127.0.0.1", port=0, allow_unauthenticated=True)
+        uport = unauth_srv.server_address[1]
+        threading.Thread(target=unauth_srv.serve_forever, daemon=True).start()
+        self.addCleanup(unauth_srv.server_close)
+        self.addCleanup(unauth_srv.shutdown)
+        for path, body in (
+            ("/v1/rpc", {"schema_version": 1, "op": "list_handoff_changes", "args": {}}),
+            ("/mcp", {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "list_handoff_changes", "arguments": {}}}),
+        ):
+            c = http.client.HTTPConnection("127.0.0.1", uport, timeout=10)
+            try:
+                c.request("POST", path, body=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"})
+                r = c.getresponse()
+                r.read()
+                self.assertEqual(r.status, 403, f"unauthenticated {path} must 403")
+            finally:
+                c.close()
+
+    def test_doorbell_poller_observed_queued_confirmed_and_no_reply_loop(self):
+        ref = f"db-{self.sfx}"
+        st, r1 = self._rpc(self.neon_tok, "post_handoff", {
+            "recipient": self.helm, "topic": "$(evil)", "body": "; rm -rf /", "ref_id": ref,
+        })
+        self.assertEqual(st, 200)
+        h1 = r1["result"]
+        base_url = f"http://127.0.0.1:{self.port}"
+        notified = []
+
+        with tempfile.TemporaryDirectory(prefix="sov-doorbell-test-") as td:
+            state_path = Path(td) / "helm_doorbell.json"
+            out1 = poll_once(base_url, self.helm_tok, state_path, notifier=lambda m: (notified.append(m), 0)[1])
+            self.assertEqual(len(out1["observed"]), 1)
+            self.assertEqual(len(out1["queued"]), 1)
+            key = out1["observed"][0]
+            self.assertNotIn("body", notified[0])
+            self.assertNotIn("topic", notified[0])
+            self.assertEqual(notified[0]["id"], h1["id"])
+
+            # Second poll with no changes is a clean no-op
+            out2 = poll_once(base_url, self.helm_tok, state_path, notifier=lambda m: (notified.append(m), 0)[1])
+            self.assertEqual(out2["observed"], [])
+            self.assertEqual(out2["queued"], [])
+
+            # Confirm state stays distinct from observed/queued
+            confirm_event(state_path, key)
+            st_doc = load_state(state_path)
+            self.assertIn(key, st_doc["observed"])
+            self.assertIn(key, st_doc["queued"])
+            self.assertIn(key, st_doc["confirmed"])
+
+            # Non-loopback non-ts.net URL rejected fail-closed
+            with self.assertRaises(PermissionError):
+                poll_once("https://evil.example.com", self.helm_tok, state_path)
