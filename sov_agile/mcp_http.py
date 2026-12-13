@@ -72,6 +72,7 @@ def scoped_tool_catalog(scope: str, *, authenticated: bool = True) -> list:
     allowed = set(server.SCOPE_OPS.get(scope, frozenset()))
     if not authenticated:
         allowed.discard('po_recall')
+        allowed.discard('list_handoffs')
     return [tool for tool in server.tool_catalog() if tool['name'] in allowed]
 
 
@@ -169,7 +170,7 @@ def handle_mcp_http(store, payload, *, principal_id, scope: str) -> tuple[int, d
         try:
             if principal_id is None:
                 server._enforce_scope(op, 'reader')
-                if op == 'po_recall':
+                if op in ('po_recall', 'list_handoffs'):
                     raise PermissionError('authenticated_principal_required')
                 result = server.dispatch_op(store, op, args)
             else:
