@@ -34,12 +34,16 @@ OPERATIONS = (
     'po_remember', 'po_recall',
     'post_handoff', 'list_handoffs', 'list_handoff_changes', 'reply_handoff',
 )
+INBOX_OPS = frozenset((
+    'list_handoffs', 'list_handoff_changes', 'post_handoff', 'reply_handoff',
+))
 READ_OPS = frozenset((
     'list_programs', 'list_visions', 'list_mvps', 'list_sprints', 'list_sprint_stories',
     'story_history', 'query_backlog', 'lint_story', 'artifact_content_sha256', 'po_recall',
     'list_handoffs', 'list_handoff_changes',
 ))
 SCOPE_OPS = {
+    'inbox_only': INBOX_OPS,
     'reader': READ_OPS,
     'factory': READ_OPS | frozenset((
         'transition_story', 'pause_sprint', 'record_evidence', 'record_delivery', 'request_review',
@@ -56,10 +60,10 @@ SCOPE_OPS = {
     'admin': frozenset(OPERATIONS) - {'sign_approval'},
 }
 ALLOWED_SCOPES_BY_KIND = {
-    'human': frozenset(('human', 'admin', 'po', 'factory', 'reader')),
-    'service': frozenset(('admin', 'factory', 'reader')),
-    'po': frozenset(('po', 'reader')),
-    'agent': frozenset(('factory', 'reader')),
+    'human': frozenset(('human', 'admin', 'po', 'factory', 'reader', 'inbox_only')),
+    'service': frozenset(('admin', 'factory', 'reader', 'inbox_only')),
+    'po': frozenset(('po', 'reader', 'inbox_only')),
+    'agent': frozenset(('factory', 'reader', 'inbox_only')),
 }
 IDENTITY_FIELDS = (
     'authored_by', 'actor_id', 'recorded_by', 'delivered_by',

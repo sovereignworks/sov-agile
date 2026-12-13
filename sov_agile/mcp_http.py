@@ -26,6 +26,7 @@ SKILL_CATALOG = {
 }
 
 SCOPE_SKILLS = {
+    'inbox_only': frozenset(),
     'reader': frozenset(('review', 'council', 'oracle', 'security_scan')),
     'factory': frozenset(('author', 'review', 'oracle')),
     'po': frozenset(SKILL_CATALOG.keys()),

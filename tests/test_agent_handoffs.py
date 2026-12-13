@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from sov_agile import db, migrator
 from sov_agile.cli import DEFAULT_MIGRATIONS
-from sov_agile.server import create_server
+from sov_agile.server import SCOPE_OPS, create_server
 from sov_agile.store import AgileStore
 
 DSN = os.environ.get("SOV_AGILE_TEST_DSN")
@@ -207,3 +207,108 @@ class TestAgentHandoffs(unittest.TestCase):
                 self.assertEqual(resp.status, 403, f"unauthenticated {path} list_handoffs must 403")
             finally:
                 conn.close()
+
+    def _mcp_raw(self, token, method, params=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).encode("utf-8")
+        try:
+            conn.request("POST", "/mcp", body=payload, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+        finally:
+            conn.close()
+
+    def _rpc_call(self, token, op, args=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        payload = json.dumps({"schema_version": 1, "op": op, "args": args or {}}).encode("utf-8")
+        try:
+            conn.request("POST", "/v1/rpc", body=payload, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+        finally:
+            conn.close()
+
+    def test_inbox_only_scope_isolation(self):
+        self.assertIn("inbox_only", SCOPE_OPS)
+        arch = f"arch-{self.sfx}"
+        arch_tok = f"tok-arch-{self.sfx}"
+        store = AgileStore(DSN)
+        store.upsert_principal(arch, "agent", "Architect", model_family="openai")
+        srv = create_server(
+            store,
+            {**self.tokens, arch_tok: {"principal": arch, "scope": "inbox_only"}},
+            host="127.0.0.1",
+            port=0,
+        )
+        orig_port = self.port
+        self.port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(setattr, self, "port", orig_port)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        # 1. MCP catalog exposes ONLY the 4 inbox tools and 0 skills/resources
+        st, body = self._mcp_raw(arch_tok, "tools/list")
+        self.assertEqual(st, 200)
+        tool_names = {t["name"] for t in body["result"]["tools"]}
+        self.assertEqual(tool_names, {"list_handoffs", "list_handoff_changes", "post_handoff", "reply_handoff"})
+        st, prompts = self._mcp_raw(arch_tok, "prompts/list")
+        self.assertEqual(st, 200)
+        self.assertEqual(prompts["result"]["prompts"], [])
+        st, _ = self._mcp_raw(arch_tok, "prompts/get", {"name": "review"})
+        self.assertEqual(st, 403)
+
+        # 2. All non-inbox read/write/approval ops fail closed (403) on /mcp and /v1/rpc
+        forbidden = (
+            ("list_programs", {}),
+            ("query_backlog", {"program_code": "CANARY"}),
+            ("list_sprints", {"program_code": "CANARY"}),
+            ("po_recall", {"program_code": "CANARY"}),
+            ("create_story", {"program_code": "CANARY", "title": "x", "body": "y"}),
+            ("transition_story", {"story_id": "0" * 32, "new_status": "ready"}),
+            ("sign_approval", {"program_code": "CANARY", "artifact_kind": "sprint", "artifact_id": "x", "artifact_sha256": "0" * 64}),
+        )
+        for op, args in forbidden:
+            st_m, _ = self._mcp_call(arch_tok, op, args)
+            self.assertEqual(st_m, 403, f"inbox_only /mcp {op} must 403")
+            st_r, _ = self._rpc_call(arch_tok, op, args)
+            self.assertEqual(st_r, 403, f"inbox_only /v1/rpc {op} must 403")
+
+        # 3. Own inbox send, list, change-feed, and reply work; unrelated handoffs stay invisible
+        st, _ = self._mcp_call(self.neon_tok, "post_handoff", {
+            "recipient": self.helm, "topic": "Private", "body": "Not for arch", "ref_id": f"priv-{self.sfx}",
+        })
+        self.assertEqual(st, 200)
+        st, body = self._mcp_call(self.neon_tok, "post_handoff", {
+            "recipient": arch, "topic": "Review", "body": "Ready", "ref_id": f"arch-{self.sfx}",
+        })
+        self.assertEqual(st, 200)
+        hid = json.loads(body["result"]["content"][0]["text"])["result"]["id"]
+
+        st, body = self._mcp_call(arch_tok, "list_handoffs", {"ref_id": f"priv-{self.sfx}"})
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body["result"]["content"][0]["text"])["result"], [])
+
+        st, body = self._mcp_call(arch_tok, "list_handoff_changes", {})
+        self.assertEqual(st, 200)
+        items = json.loads(body["result"]["content"][0]["text"])["result"]["items"]
+        self.assertTrue(any(it["id"] == hid for it in items))
+        self.assertFalse(any(it.get("ref_id") == f"priv-{self.sfx}" for it in items))
+
+        st, body = self._mcp_call(arch_tok, "reply_handoff", {
+            "handoff_id": hid, "reply_text": "Reviewed.", "status": "replied",
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body["result"]["content"][0]["text"])["result"]["replied_by"], arch)
+
+        st, body = self._mcp_call(arch_tok, "post_handoff", {
+            "recipient": self.neon, "topic": "Note", "body": "Scoped note", "ref_id": f"arch-{self.sfx}",
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body["result"]["content"][0]["text"])["result"]["sender_id"], arch)
