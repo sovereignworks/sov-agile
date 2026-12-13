@@ -412,7 +412,7 @@ class GovernanceStoreMixin:
             clean_after_id = after_id.strip()
         since_dt = self._parse_cursor_ts(since_updated_at) if since_updated_at is not None else None
 
-        clauses = ['TRUE']
+        clauses = ['change_xid < pg_snapshot_xmin(pg_current_snapshot())']
         params: list = []
         kind = self._lookup_principal_kind(actor_id)
         if kind != 'human':
@@ -421,7 +421,7 @@ class GovernanceStoreMixin:
             else:
                 clauses.append('(recipient = %s OR sender_id = %s)')
             params.extend((actor_id, actor_id))
-        elif not include_broadcasts:
+        if not include_broadcasts:
             clauses.append("recipient <> 'all'")
         if exclude_self_actions:
             clauses.append('COALESCE(replied_by, sender_id) <> %s')

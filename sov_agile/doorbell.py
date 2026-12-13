@@ -8,6 +8,7 @@ structured metadata env vars (never interpolating untrusted message text).
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import subprocess
@@ -15,9 +16,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 
 def _utc_now() -> str:
@@ -117,6 +119,18 @@ def _run_notify_cmd(cmd: list[str], meta: dict[str, Any]) -> int:
     return int(proc.returncode)
 
 
+@contextmanager
+def _state_lock(path: Path) -> Iterator[None]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_suffix(path.suffix + '.lock')
+    with lock_path.open('a+', encoding='utf-8') as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def poll_once(
     base_url: str,
     token: str,
@@ -128,45 +142,58 @@ def poll_once(
 ) -> dict[str, Any]:
     """Drain all new/updated handoff changes into observed -> queued state safely."""
     url = _validate_url(base_url)
-    state = load_state(state_path)
     newly_observed: list[str] = []
     newly_queued: list[str] = []
     notify_fn = notifier or ((lambda meta: _run_notify_cmd(notify_cmd, meta)) if notify_cmd else None)
 
+    with _state_lock(state_path):
+        cursor = load_state(state_path).get('cursor')
+
     while True:
-        page = _rpc_changes(url, token, state.get('cursor'), limit=limit)
+        page = _rpc_changes(url, token, cursor, limit=limit)
         items = page.get('items') or []
-        for item in items:
-            key = _event_key(item)
-            if key not in state['observed']:
-                state['observed'][key] = _safe_metadata(item)
-                newly_observed.append(key)
-        if page.get('next_cursor') is not None:
-            state['cursor'] = page['next_cursor']
-        save_state(state_path, state)
+        with _state_lock(state_path):
+            state = load_state(state_path)
+            for item in items:
+                key = _event_key(item)
+                if key not in state['observed']:
+                    state['observed'][key] = _safe_metadata(item)
+                    newly_observed.append(key)
+            if page.get('next_cursor') is not None:
+                state['cursor'] = page['next_cursor']
+            cursor = state['cursor']
+            save_state(state_path, state)
         if not page.get('has_more'):
             break
 
     if notify_fn is not None:
-        for key, meta in list(state['observed'].items()):
-            if key in state['queued'] or key in state['confirmed']:
-                continue
+        with _state_lock(state_path):
+            snap = load_state(state_path)
+            pending = [
+                (key, meta)
+                for key, meta in snap['observed'].items()
+                if key not in snap['queued'] and key not in snap['confirmed']
+            ]
+        for key, meta in pending:
             rc = notify_fn(meta)
             if rc == 0:
-                state['queued'][key] = {'queued_at': _utc_now(), 'notify_rc': rc}
+                with _state_lock(state_path):
+                    fresh = load_state(state_path)
+                    fresh['queued'][key] = {'queued_at': _utc_now(), 'notify_rc': rc}
+                    save_state(state_path, fresh)
                 newly_queued.append(key)
-                save_state(state_path, state)
 
-    return {'observed': newly_observed, 'queued': newly_queued, 'cursor': state['cursor']}
+    return {'observed': newly_observed, 'queued': newly_queued, 'cursor': cursor}
 
 
 def confirm_event(state_path: Path, event_key: str) -> dict[str, Any]:
     """Mark an observed/queued handoff event as confirmed by the receiving session."""
-    state = load_state(state_path)
-    if event_key not in state['observed']:
-        raise KeyError(f'unknown_event_key:{event_key}')
-    state['confirmed'][event_key] = {'confirmed_at': _utc_now()}
-    save_state(state_path, state)
+    with _state_lock(state_path):
+        state = load_state(state_path)
+        if event_key not in state['observed']:
+            raise KeyError(f'unknown_event_key:{event_key}')
+        state['confirmed'][event_key] = {'confirmed_at': _utc_now()}
+        save_state(state_path, state)
     return {'confirmed': event_key}
 
 

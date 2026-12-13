@@ -129,14 +129,19 @@ class TestHandoffChangeFeedAndDoorbell(unittest.TestCase):
         self.assertEqual(seen_ids, sorted([h1["id"], h2["id"]]))
         self.assertNotIn(hb["id"], seen_ids)
 
-        # 3. Other cannot snoop private neon->Helm changes
+        # 3. Other cannot snoop private neon->Helm changes;
+        #    also reply to a broadcast originally sent by Neon is excluded when include_broadcasts=False
+        st, _ = self._rpc(self.helm_tok, "reply_handoff", {
+            "handoff_id": hb["id"], "reply_text": "Broadcast reply", "status": "replied",
+        })
+        self.assertEqual(st, 200)
         st, other_resp = self._rpc(self.other_tok, "list_handoff_changes", {
             "include_broadcasts": False, "exclude_self_actions": True,
         })
         self.assertEqual(st, 200)
         self.assertEqual(other_resp["result"]["items"], [])
 
-        # 4. Neon excludes its own initial sends (exclude_self_actions=True) -> empty
+        # 4. Neon excludes its own sends AND broadcast replies when include_broadcasts=False -> empty
         st, neon_empty = self._rpc(self.neon_tok, "list_handoff_changes", {
             "include_broadcasts": False, "exclude_self_actions": True,
         })
@@ -209,13 +214,69 @@ class TestHandoffChangeFeedAndDoorbell(unittest.TestCase):
             self.assertEqual(out2["observed"], [])
             self.assertEqual(out2["queued"], [])
 
-            # Confirm state stays distinct from observed/queued
+            # Confirm state stays distinct and survives concurrent confirm during notifier
+            st2, r2 = self._rpc(self.neon_tok, "post_handoff", {
+                "recipient": self.helm, "topic": "Second", "body": "Body", "ref_id": ref,
+            })
+            self.assertEqual(st2, 200)
+            h2 = r2["result"]
+
+            def _notify_and_confirm(meta):
+                notified.append(meta)
+                confirm_event(state_path, f"{meta['id']}@{meta['updated_at']}")
+                return 0
+
+            out3 = poll_once(base_url, self.helm_tok, state_path, notifier=_notify_and_confirm)
+            self.assertEqual(len(out3["observed"]), 1)
+            key2 = out3["observed"][0]
+            self.assertEqual(h2["id"], notified[-1]["id"])
             confirm_event(state_path, key)
             st_doc = load_state(state_path)
             self.assertIn(key, st_doc["observed"])
             self.assertIn(key, st_doc["queued"])
             self.assertIn(key, st_doc["confirmed"])
+            self.assertIn(key2, st_doc["confirmed"])
+            self.assertIn(key2, st_doc["queued"])
 
             # Non-loopback non-ts.net URL rejected fail-closed
             with self.assertRaises(PermissionError):
                 poll_once("https://evil.example.com", self.helm_tok, state_path)
+
+    def test_concurrent_out_of_order_commit_never_misses_handoff(self):
+        ref = f"ooo-{self.sfx}"
+        hid_a = f"ooo-a-{self.sfx}"
+        # Open TX A, insert handoff A, do NOT commit yet
+        conn_a = db.connect(DSN)
+        self.addCleanup(conn_a.close)
+        conn_a.execute(
+            "INSERT INTO agent_handoffs (id, sender_id, recipient, topic, body, ref_id) "
+            "VALUES (%s, %s, %s, 'TX A', 'Uncommitted first', %s)",
+            (hid_a, self.neon, self.helm, ref),
+        )
+        # Commit handoff B via normal RPC while TX A is still open
+        st, rb = self._rpc(self.neon_tok, "post_handoff", {
+            "recipient": self.helm, "topic": "TX B", "body": "Committed second", "ref_id": ref,
+        })
+        self.assertEqual(st, 200)
+        hid_b = rb["result"]["id"]
+
+        # Poll while TX A is open: cursor must NOT skip past uncommitted TX A
+        st, mid = self._rpc(self.helm_tok, "list_handoff_changes", {
+            "include_broadcasts": False, "exclude_self_actions": True,
+        })
+        self.assertEqual(st, 200)
+        mid_ids = [i["id"] for i in mid["result"]["items"]]
+        cursor = mid["result"]["next_cursor"]
+
+        # Now commit TX A and resume from cursor -> BOTH A and B must have been delivered
+        conn_a.commit()
+        args = {"include_broadcasts": False, "exclude_self_actions": True}
+        if cursor:
+            args["since_updated_at"] = cursor["since_updated_at"]
+            if cursor.get("after_id"):
+                args["after_id"] = cursor["after_id"]
+        st, after = self._rpc(self.helm_tok, "list_handoff_changes", args)
+        self.assertEqual(st, 200)
+        delivered = set(mid_ids) | {i["id"] for i in after["result"]["items"]}
+        self.assertIn(hid_a, delivered)
+        self.assertIn(hid_b, delivered)
