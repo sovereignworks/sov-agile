@@ -81,6 +81,7 @@ class TestAgentHandoffs(unittest.TestCase):
         })
         self.assertEqual(st, 200)
         self.assertIn("result", body, f"expected MCP result, got {body}")
+        self.assertFalse(body["result"].get("isError"), f"MCP tool error: {body}")
         res = json.loads(body["result"]["content"][0]["text"])
         self.assertTrue(res["ok"])
         handoff = res["result"]
