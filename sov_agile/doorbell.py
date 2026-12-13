@@ -107,13 +107,21 @@ def _safe_metadata(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_MAX_ENV_ITEMS = 50
+
+
 def _run_notify_cmd(cmd: list[str], meta: dict[str, Any]) -> int:
     env = os.environ.copy()
+    ids = list(meta.get('ids') or [meta['id']])
+    keys = list(meta.get('keys') or [])
+    senders = list(meta.get('senders') or ([meta['sender_id']] if meta.get('sender_id') else []))
+    truncated = len(ids) > _MAX_ENV_ITEMS or len(keys) > _MAX_ENV_ITEMS or len(senders) > _MAX_ENV_ITEMS
     env.update({
         'SOV_HANDOFF_COUNT': str(meta.get('count', 1)),
-        'SOV_HANDOFF_IDS': ','.join(meta.get('ids') or [meta['id']]),
-        'SOV_HANDOFF_KEYS': ','.join(meta.get('keys') or []),
-        'SOV_HANDOFF_SENDERS': ','.join(meta.get('senders') or ([meta['sender_id']] if meta.get('sender_id') else [])),
+        'SOV_HANDOFF_TRUNCATED': '1' if truncated else '0',
+        'SOV_HANDOFF_IDS': ','.join(ids[:_MAX_ENV_ITEMS]),
+        'SOV_HANDOFF_KEYS': ','.join(keys[:_MAX_ENV_ITEMS]),
+        'SOV_HANDOFF_SENDERS': ','.join(senders[:_MAX_ENV_ITEMS]),
         'SOV_HANDOFF_ID': meta['id'],
         'SOV_HANDOFF_SENDER': meta['sender_id'],
         'SOV_HANDOFF_RECIPIENT': meta['recipient'],
@@ -122,7 +130,8 @@ def _run_notify_cmd(cmd: list[str], meta: dict[str, Any]) -> int:
         'SOV_HANDOFF_REF_ID': meta['ref_id'],
         'SOV_HANDOFF_UPDATED_AT': meta['updated_at'],
     })
-    proc = subprocess.run(cmd, env=env, shell=False, capture_output=True, text=True, timeout=30, check=False)
+    payload = json.dumps(meta, separators=(',', ':'))
+    proc = subprocess.run(cmd, input=payload, env=env, shell=False, capture_output=True, text=True, timeout=30, check=False)
     return int(proc.returncode)
 
 

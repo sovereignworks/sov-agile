@@ -2,6 +2,7 @@
 import http.client
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -417,3 +418,29 @@ class TestHandoffChangeFeedAndDoorbell(unittest.TestCase):
             self.assertEqual(len(deliveries), 1, f"expected 1 batched delivery, got {len(deliveries)}")
             self.assertEqual(deliveries[0]["count"], 5)
             self.assertEqual(set(deliveries[0]["ids"]), set(posted_ids))
+
+            # Oversized backlog (>2,000 events) must not raise E2BIG in _run_notify_cmd:
+            # env vars are bounded while full JSON metadata is delivered cleanly on stdin.
+            from sov_agile.doorbell import _run_notify_cmd
+
+            big_ids = [f"handoff-{i:04d}-abcdef0123456789" for i in range(2200)]
+            big_keys = [f"{hid}@2026-12-13T16:00:00+00:00" for hid in big_ids]
+            big_meta = {
+                "id": big_ids[-1], "sender_id": "neon", "recipient": "helm",
+                "replied_by": "", "status": "open", "ref_id": "big", "updated_at": "2026-12-13T16:00:00+00:00",
+                "count": len(big_keys), "ids": big_ids, "keys": big_keys, "senders": ["neon"],
+            }
+            out_file = Path(td) / "big_out.json"
+            probe = (
+                "import json, os, sys; "
+                "d = json.loads(sys.stdin.read()); "
+                "open(sys.argv[1], 'w').write(json.dumps({"
+                "'count': os.environ['SOV_HANDOFF_COUNT'], "
+                "'trunc': os.environ['SOV_HANDOFF_TRUNCATED'], "
+                "'env_keys': len(os.environ['SOV_HANDOFF_KEYS'].split(',')), "
+                "'stdin_keys': len(d['keys'])}))"
+            )
+            rc = _run_notify_cmd([sys.executable, "-c", probe, str(out_file)], big_meta)
+            self.assertEqual(rc, 0)
+            res = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(res, {"count": "2200", "trunc": "1", "env_keys": 50, "stdin_keys": 2200})
