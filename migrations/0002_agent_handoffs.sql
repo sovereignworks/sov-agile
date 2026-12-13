@@ -1,7 +1,7 @@
 CREATE TABLE agent_handoffs (
     id TEXT PRIMARY KEY,
     sender_id TEXT NOT NULL REFERENCES principals(id),
-    recipient TEXT NOT NULL CHECK (recipient ~ '^[a-z0-9][a-z0-9_-]{1,39}$'),
+    recipient TEXT NOT NULL CHECK (recipient ~ '^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$'),
     topic TEXT NOT NULL CHECK (length(trim(topic)) BETWEEN 1 AND 200),
     body TEXT NOT NULL CHECK (length(trim(body)) BETWEEN 1 AND 16000),
     ref_id TEXT NOT NULL DEFAULT '',
