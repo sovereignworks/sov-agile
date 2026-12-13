@@ -332,3 +332,48 @@ class TestHandoffChangeFeedAndDoorbell(unittest.TestCase):
         self.assertEqual(st, 200)
         p2_ids = [i["id"] for i in p2["result"]["items"]]
         self.assertIn(hid_y, p2_ids)
+
+        # Preserve since_updated_at cutoff across next_cursor pagination even when
+        # an older-timestamp row has a larger xid than a newer-timestamp row
+        hid_cut_a = f"cut-a-{self.sfx}"
+        hid_cut_b = f"cut-b-{self.sfx}"
+        hid_cut_c = f"cut-c-{self.sfx}"
+        conn_ca = db.connect(DSN)
+        self.addCleanup(conn_ca.close)
+        conn_ca.execute("SELECT pg_current_xact_id()")
+        with db.connect(DSN) as conn_cb:
+            row_b = conn_cb.execute(
+                "INSERT INTO agent_handoffs (id, sender_id, recipient, topic, body, ref_id) "
+                "VALUES (%s, %s, %s, 'Cut B', 'Before cutoff', %s) RETURNING updated_at",
+                (hid_cut_b, self.neon, self.helm, ref),
+            ).fetchone()
+            conn_cb.commit()
+            cutoff_ts = row_b["updated_at"].isoformat()
+        conn_ca.execute(
+            "INSERT INTO agent_handoffs (id, sender_id, recipient, topic, body, ref_id) "
+            "VALUES (%s, %s, %s, 'Cut A', 'After cutoff smaller xid', %s)",
+            (hid_cut_a, self.neon, self.helm, ref),
+        )
+        conn_ca.commit()
+        with db.connect(DSN) as conn_cc:
+            conn_cc.execute(
+                "INSERT INTO agent_handoffs (id, sender_id, recipient, topic, body, ref_id) "
+                "VALUES (%s, %s, %s, 'Cut C', 'After cutoff larger xid', %s)",
+                (hid_cut_c, self.neon, self.helm, ref),
+            )
+            conn_cc.commit()
+
+        cut_seen = []
+        cur_cut = {"since_updated_at": cutoff_ts}
+        for _ in range(5):
+            st, pr = self._rpc(self.helm_tok, "list_handoff_changes", {
+                "include_broadcasts": False, "exclude_self_actions": True, "limit": 1, **cur_cut,
+            })
+            self.assertEqual(st, 200, pr)
+            res = pr["result"]
+            cut_seen.extend(i["id"] for i in res["items"])
+            cur_cut = res["next_cursor"] or {}
+            if not res["has_more"]:
+                break
+        self.assertEqual(cut_seen, [hid_cut_a, hid_cut_c])
+        self.assertNotIn(hid_cut_b, cut_seen)

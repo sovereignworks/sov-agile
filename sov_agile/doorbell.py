@@ -69,12 +69,11 @@ def _rpc_changes(base_url: str, token: str, cursor: dict[str, Any] | None, limit
         'exclude_self_actions': True,
         'limit': limit,
     }
-    if isinstance(cursor, dict) and cursor.get('after_xid'):
-        args['after_xid'] = str(cursor['after_xid'])
-        if cursor.get('after_id'):
-            args['after_id'] = str(cursor['after_id'])
-    elif isinstance(cursor, dict) and cursor.get('since_updated_at'):
-        args['since_updated_at'] = str(cursor['since_updated_at'])
+    if isinstance(cursor, dict):
+        if cursor.get('after_xid'):
+            args['after_xid'] = str(cursor['after_xid'])
+        if cursor.get('since_updated_at'):
+            args['since_updated_at'] = str(cursor['since_updated_at'])
         if cursor.get('after_id'):
             args['after_id'] = str(cursor['after_id'])
     payload = json.dumps({'schema_version': 1, 'op': 'list_handoff_changes', 'args': args}).encode('utf-8')

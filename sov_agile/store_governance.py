@@ -413,8 +413,6 @@ class GovernanceStoreMixin:
             raise ValueError('invalid_boolean_flag')
         if not actor_id or not actor_id.strip():
             raise PermissionError('authenticated_principal_required')
-        if after_xid is not None and since_updated_at is not None:
-            raise ValueError('ambiguous_cursor_params')
         if after_id is not None and after_xid is None and since_updated_at is None:
             raise ValueError('after_id_requires_cursor')
         clean_after_id: str | None = None
@@ -439,18 +437,19 @@ class GovernanceStoreMixin:
         if exclude_self_actions:
             clauses.append('COALESCE(replied_by, sender_id) <> %s')
             params.append(actor_id)
+        if since_dt is not None:
+            if clean_xid is None and clean_after_id is not None:
+                clauses.append('(updated_at, id) > (%s, %s)')
+                params.extend((since_dt, clean_after_id))
+            else:
+                clauses.append('updated_at > %s')
+                params.append(since_dt)
         if clean_xid is not None and clean_after_id is not None:
             clauses.append('(change_xid, id) > (%s::text::xid8, %s)')
             params.extend((clean_xid, clean_after_id))
         elif clean_xid is not None:
             clauses.append('change_xid > %s::text::xid8')
             params.append(clean_xid)
-        elif since_dt is not None and clean_after_id is not None:
-            clauses.append('(updated_at, id) > (%s, %s)')
-            params.extend((since_dt, clean_after_id))
-        elif since_dt is not None:
-            clauses.append('updated_at > %s')
-            params.append(since_dt)
 
         params.append(limit + 1)
         rows = self._all(
@@ -464,9 +463,11 @@ class GovernanceStoreMixin:
             item['change_xid'] = str(item['change_xid'])
         if items:
             last = items[-1]
-            next_cursor = {'after_xid': last['change_xid'], 'after_id': last['id']}
+            next_cursor: dict | None = {'after_xid': last['change_xid'], 'after_id': last['id']}
         elif clean_xid is not None:
             next_cursor = {'after_xid': clean_xid, 'after_id': clean_after_id}
         else:
             next_cursor = None
+        if next_cursor is not None and since_dt is not None:
+            next_cursor['since_updated_at'] = since_dt.isoformat()
         return {'items': items, 'has_more': has_more, 'next_cursor': next_cursor}
