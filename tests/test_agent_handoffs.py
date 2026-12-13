@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from sov_agile import db, migrator
 from sov_agile.cli import DEFAULT_MIGRATIONS
-from sov_agile.server import create_server
+from sov_agile.server import SCOPE_OPS, create_server
 from sov_agile.store import AgileStore
 
 DSN = os.environ.get("SOV_AGILE_TEST_DSN")
@@ -235,6 +235,7 @@ class TestAgentHandoffs(unittest.TestCase):
             conn.close()
 
     def test_inbox_only_scope_isolation(self):
+        self.assertIn("inbox_only", SCOPE_OPS)
         arch = f"arch-{self.sfx}"
         arch_tok = f"tok-arch-{self.sfx}"
         store = AgileStore(DSN)
