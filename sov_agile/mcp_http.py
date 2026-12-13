@@ -72,6 +72,7 @@ def scoped_tool_catalog(scope: str, *, authenticated: bool = True) -> list:
     allowed = set(server.SCOPE_OPS.get(scope, frozenset()))
     if not authenticated:
         allowed.discard('po_recall')
+        allowed.discard('list_handoffs')
     return [tool for tool in server.tool_catalog() if tool['name'] in allowed]
 
 

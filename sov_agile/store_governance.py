@@ -270,3 +270,101 @@ class GovernanceStoreMixin:
             ORDER BY created_at DESC, id DESC LIMIT %s''',
             (program_code, po_principal_id, include_superseded,
              PRIVACY_RANK[max_privacy_tier], limit))
+
+    @atomic
+    def post_handoff(
+        self,
+        recipient: str,
+        topic: str,
+        body: str,
+        *,
+        ref_id: str = '',
+        needs_human_approval: bool = False,
+        sender_id: str | None = None,
+    ) -> dict:
+        if not sender_id or not sender_id.strip():
+            raise PermissionError('authenticated_principal_required')
+        rec = recipient.strip().lower()
+        top = topic.strip()
+        txt = body.strip()
+        if not rec or not top or not txt:
+            raise ValueError('invalid_handoff_fields')
+        return self._insert(
+            'agent_handoffs',
+            sender_id=sender_id,
+            recipient=rec,
+            topic=top,
+            body=txt,
+            ref_id=(ref_id or '').strip(),
+            needs_human_approval=bool(needs_human_approval),
+        )
+
+    def _lookup_principal_kind(self, principal_id: str) -> str:
+        rows = self._all('SELECT kind, active FROM principals WHERE id = %s', (principal_id,))
+        if not rows or rows[0]['active'] is not True:
+            raise PermissionError('active_principal_required')
+        return rows[0]['kind']
+
+    @atomic
+    def list_handoffs(
+        self,
+        *,
+        recipient: str | None = None,
+        status: str | None = None,
+        ref_id: str | None = None,
+        limit: int = 50,
+        actor_id: str | None = None,
+    ) -> list:
+        if type(limit) is not int or limit < 0 or limit > 200:
+            raise ValueError('invalid_limit')
+        if status is not None and status not in ('open', 'acked', 'replied', 'closed'):
+            raise ValueError('invalid_handoff_status')
+        clauses = ['TRUE']
+        params: list = []
+        if actor_id is not None:
+            kind = self._lookup_principal_kind(actor_id)
+            if kind not in ('human', 'po'):
+                clauses.append("(recipient = %s OR recipient = 'all' OR sender_id = %s)")
+                params.extend((actor_id, actor_id))
+        if recipient is not None:
+            clauses.append('recipient = %s')
+            params.append(recipient.strip().lower())
+        if status is not None:
+            clauses.append('status = %s')
+            params.append(status)
+        if ref_id is not None:
+            clauses.append('ref_id = %s')
+            params.append(ref_id.strip())
+        params.append(limit)
+        return self._all(
+            f"SELECT * FROM agent_handoffs WHERE {' AND '.join(clauses)} "
+            'ORDER BY created_at DESC, id DESC LIMIT %s',
+            tuple(params),
+        )
+
+    @atomic
+    def reply_handoff(
+        self,
+        handoff_id: str,
+        reply_text: str,
+        *,
+        status: str = 'replied',
+        actor_id: str | None = None,
+    ) -> dict:
+        if not actor_id or not actor_id.strip():
+            raise PermissionError('authenticated_principal_required')
+        if status not in ('acked', 'replied', 'closed'):
+            raise ValueError('invalid_handoff_status')
+        row = self._get('agent_handoffs', handoff_id)
+        kind = self._lookup_principal_kind(actor_id)
+        if (
+            kind != 'human'
+            and row['sender_id'] != actor_id
+            and row['recipient'] not in (actor_id, 'all')
+        ):
+            raise PermissionError('handoff_reply_forbidden')
+        return self._one(
+            'UPDATE agent_handoffs SET status = %s, reply_text = %s, replied_by = %s, '
+            'updated_at = now() WHERE id = %s RETURNING *',
+            (status, reply_text.strip(), actor_id, handoff_id),
+        )

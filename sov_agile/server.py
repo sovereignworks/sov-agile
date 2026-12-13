@@ -32,23 +32,25 @@ OPERATIONS = (
     'artifact_content_sha256', 'request_review', 'claim_review', 'record_review_verdict',
     'record_review_merge', 'record_observation', 'propose_feedback_story',
     'po_remember', 'po_recall',
+    'post_handoff', 'list_handoffs', 'reply_handoff',
 )
 READ_OPS = frozenset((
     'list_programs', 'list_visions', 'list_mvps', 'list_sprints', 'list_sprint_stories',
     'story_history', 'query_backlog', 'lint_story', 'artifact_content_sha256', 'po_recall',
+    'list_handoffs',
 ))
 SCOPE_OPS = {
     'reader': READ_OPS,
     'factory': READ_OPS | frozenset((
         'transition_story', 'pause_sprint', 'record_evidence', 'record_delivery', 'request_review',
         'claim_review', 'record_review_verdict', 'record_review_merge',
-        'record_observation', 'propose_feedback_story',
+        'record_observation', 'propose_feedback_story', 'post_handoff', 'reply_handoff',
     )),
     'po': READ_OPS | frozenset((
         'upsert_program', 'create_vision', 'revise_vision', 'create_mvp',
         'create_story', 'update_story', 'rank_stories', 'plan_sprint',
         'pause_sprint', 'close_sprint', 'record_decision',
-        'propose_feedback_story', 'po_remember', 'po_recall',
+        'propose_feedback_story', 'po_remember', 'po_recall', 'post_handoff', 'reply_handoff',
     )),
     'human': frozenset(OPERATIONS),
     'admin': frozenset(OPERATIONS) - {'sign_approval'},
@@ -61,7 +63,7 @@ ALLOWED_SCOPES_BY_KIND = {
 }
 IDENTITY_FIELDS = (
     'authored_by', 'actor_id', 'recorded_by', 'delivered_by',
-    'decided_by', 'signer_id', 'reviewer_id', 'author_id',
+    'decided_by', 'signer_id', 'reviewer_id', 'author_id', 'sender_id',
 )
 JSON_TYPES = {str: 'string', bool: 'boolean', int: 'integer', dict: 'object', list: 'array'}
 
