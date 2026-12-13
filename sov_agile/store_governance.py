@@ -286,8 +286,6 @@ class GovernanceStoreMixin:
         if not sender_id or not sender_id.strip():
             raise PermissionError('authenticated_principal_required')
         rec = recipient.strip()
-        if rec.lower() == 'all':
-            rec = 'all'
         top = topic.strip()
         txt = body.strip()
         if not rec or not top or not txt:
@@ -331,9 +329,8 @@ class GovernanceStoreMixin:
             clauses.append("(recipient = %s OR recipient = 'all' OR sender_id = %s)")
             params.extend((actor_id, actor_id))
         if recipient is not None:
-            rfilt = recipient.strip()
             clauses.append('recipient = %s')
-            params.append('all' if rfilt.lower() == 'all' else rfilt)
+            params.append(recipient.strip())
         if status is not None:
             clauses.append('status = %s')
             params.append(status)
