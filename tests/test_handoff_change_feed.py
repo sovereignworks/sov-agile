@@ -2,6 +2,7 @@
 import http.client
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -381,3 +382,65 @@ class TestHandoffChangeFeedAndDoorbell(unittest.TestCase):
                 break
         self.assertEqual(cut_seen, [hid_cut_a, hid_cut_c])
         self.assertNotIn(hid_cut_b, cut_seen)
+
+    def test_doorbell_batches_five_messages_and_deduplicates_concurrent_pollers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+
+        ref = f"batch-{self.sfx}"
+        posted_ids = []
+        for idx in range(5):
+            st, resp = self._rpc(self.neon_tok, "post_handoff", {
+                "recipient": self.helm, "topic": f"Msg {idx}", "body": f"Body {idx}", "ref_id": ref,
+            })
+            self.assertEqual(st, 200)
+            posted_ids.append(resp["result"]["id"])
+
+        base_url = f"http://127.0.0.1:{self.port}"
+        with tempfile.TemporaryDirectory(prefix="sov-doorbell-batch-") as td:
+            state_path = Path(td) / "batch_state.json"
+            deliveries = []
+            barrier = threading.Barrier(2)
+
+            def _slow_notifier(meta):
+                time.sleep(0.15)
+                deliveries.append(meta)
+                return 0
+
+            def _worker():
+                barrier.wait(timeout=5)
+                return poll_once(base_url, self.helm_tok, state_path, notifier=_slow_notifier)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1, f2 = pool.submit(_worker), pool.submit(_worker)
+                f1.result(timeout=15)
+                f2.result(timeout=15)
+            self.assertEqual(len(deliveries), 1, f"expected 1 batched delivery, got {len(deliveries)}")
+            self.assertEqual(deliveries[0]["count"], 5)
+            self.assertEqual(set(deliveries[0]["ids"]), set(posted_ids))
+
+            # Oversized backlog (>2,000 events) must not raise E2BIG in _run_notify_cmd:
+            # env vars are bounded while full JSON metadata is delivered cleanly on stdin.
+            from sov_agile.doorbell import _run_notify_cmd
+
+            big_ids = [f"handoff-{i:04d}-abcdef0123456789" for i in range(2200)]
+            big_keys = [f"{hid}@2026-12-13T16:00:00+00:00" for hid in big_ids]
+            big_meta = {
+                "id": big_ids[-1], "sender_id": "neon", "recipient": "helm",
+                "replied_by": "", "status": "open", "ref_id": "big", "updated_at": "2026-12-13T16:00:00+00:00",
+                "count": len(big_keys), "ids": big_ids, "keys": big_keys, "senders": ["neon"],
+            }
+            out_file = Path(td) / "big_out.json"
+            probe = (
+                "import json, os, sys; "
+                "d = json.loads(sys.stdin.read()); "
+                "open(sys.argv[1], 'w').write(json.dumps({"
+                "'count': os.environ['SOV_HANDOFF_COUNT'], "
+                "'trunc': os.environ['SOV_HANDOFF_TRUNCATED'], "
+                "'env_keys': len(os.environ['SOV_HANDOFF_KEYS'].split(',')), "
+                "'stdin_keys': len(d['keys'])}))"
+            )
+            rc = _run_notify_cmd([sys.executable, "-c", probe, str(out_file)], big_meta)
+            self.assertEqual(rc, 0)
+            res = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(res, {"count": "2200", "trunc": "1", "env_keys": 50, "stdin_keys": 2200})
