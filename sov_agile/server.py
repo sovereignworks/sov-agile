@@ -32,12 +32,12 @@ OPERATIONS = (
     'artifact_content_sha256', 'request_review', 'claim_review', 'record_review_verdict',
     'record_review_merge', 'record_observation', 'propose_feedback_story',
     'po_remember', 'po_recall',
-    'post_handoff', 'list_handoffs', 'reply_handoff',
+    'post_handoff', 'list_handoffs', 'list_handoff_changes', 'reply_handoff',
 )
 READ_OPS = frozenset((
     'list_programs', 'list_visions', 'list_mvps', 'list_sprints', 'list_sprint_stories',
     'story_history', 'query_backlog', 'lint_story', 'artifact_content_sha256', 'po_recall',
-    'list_handoffs',
+    'list_handoffs', 'list_handoff_changes',
 ))
 SCOPE_OPS = {
     'reader': READ_OPS,
@@ -418,7 +418,7 @@ def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
                 op, args, correlation = _envelope(payload)
                 if self.principal_id is None:
                     _enforce_scope(op, 'reader')
-                    if op in ('po_recall', 'list_handoffs'):
+                    if op in ('po_recall', 'list_handoffs', 'list_handoff_changes'):
                         raise PermissionError('authenticated_principal_required')
                     result = dispatch_op(store, op, args)
                 else:
