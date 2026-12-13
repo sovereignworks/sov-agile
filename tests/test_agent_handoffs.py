@@ -19,7 +19,12 @@ class TestAgentHandoffs(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         with db.connect(DSN) as conn:
-            migrator.migrate(conn, DEFAULT_MIGRATIONS)
+            has_principals = (
+                conn.execute("SELECT to_regclass('public.principals')").fetchone()[0]
+                is not None
+            )
+            if not has_principals or (DEFAULT_MIGRATIONS / "0002_agent_handoffs.sql").is_file():
+                migrator.migrate(conn, DEFAULT_MIGRATIONS)
 
     def setUp(self):
         sfx = uuid4().hex[:8]
@@ -76,6 +81,7 @@ class TestAgentHandoffs(unittest.TestCase):
             "needs_human_approval": True,
         })
         self.assertEqual(st, 200)
+        self.assertIn("result", body, f"expected MCP result, got {body}")
         res = json.loads(body["result"]["content"][0]["text"])
         self.assertTrue(res["ok"])
         handoff = res["result"]
