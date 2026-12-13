@@ -385,10 +385,20 @@ class GovernanceStoreMixin:
             raise ValueError('invalid_since_updated_at')
         return dt
 
+    @staticmethod
+    def _parse_cursor_xid(raw: str) -> str:
+        if not isinstance(raw, str) or not raw.strip().isdigit():
+            raise ValueError('invalid_after_xid')
+        val = int(raw.strip())
+        if val < 0 or val > (1 << 64) - 1:
+            raise ValueError('invalid_after_xid')
+        return str(val)
+
     @atomic
     def list_handoff_changes(
         self,
         *,
+        after_xid: str | None = None,
         since_updated_at: str | None = None,
         after_id: str | None = None,
         include_broadcasts: bool = True,
@@ -396,20 +406,23 @@ class GovernanceStoreMixin:
         limit: int = 50,
         actor_id: str | None = None,
     ) -> dict:
-        """Return paginated handoff creations and updates ordered ascending by (updated_at, id)."""
+        """Return paginated handoff creations and updates ordered ascending by (change_xid, id)."""
         if type(limit) is not int or limit < 1 or limit > 200:
             raise ValueError('invalid_limit')
         if type(include_broadcasts) is not bool or type(exclude_self_actions) is not bool:
             raise ValueError('invalid_boolean_flag')
         if not actor_id or not actor_id.strip():
             raise PermissionError('authenticated_principal_required')
-        if after_id is not None and since_updated_at is None:
-            raise ValueError('after_id_requires_since_updated_at')
+        if after_xid is not None and since_updated_at is not None:
+            raise ValueError('ambiguous_cursor_params')
+        if after_id is not None and after_xid is None and since_updated_at is None:
+            raise ValueError('after_id_requires_cursor')
         clean_after_id: str | None = None
         if after_id is not None:
             if not isinstance(after_id, str) or not after_id.strip():
                 raise ValueError('invalid_after_id')
             clean_after_id = after_id.strip()
+        clean_xid = self._parse_cursor_xid(after_xid) if after_xid is not None else None
         since_dt = self._parse_cursor_ts(since_updated_at) if since_updated_at is not None else None
 
         clauses = ['change_xid < pg_snapshot_xmin(pg_current_snapshot())']
@@ -426,7 +439,13 @@ class GovernanceStoreMixin:
         if exclude_self_actions:
             clauses.append('COALESCE(replied_by, sender_id) <> %s')
             params.append(actor_id)
-        if since_dt is not None and clean_after_id is not None:
+        if clean_xid is not None and clean_after_id is not None:
+            clauses.append('(change_xid, id) > (%s::text::xid8, %s)')
+            params.extend((clean_xid, clean_after_id))
+        elif clean_xid is not None:
+            clauses.append('change_xid > %s::text::xid8')
+            params.append(clean_xid)
+        elif since_dt is not None and clean_after_id is not None:
             clauses.append('(updated_at, id) > (%s, %s)')
             params.extend((since_dt, clean_after_id))
         elif since_dt is not None:
@@ -436,16 +455,18 @@ class GovernanceStoreMixin:
         params.append(limit + 1)
         rows = self._all(
             f"SELECT * FROM agent_handoffs WHERE {' AND '.join(clauses)} "
-            'ORDER BY updated_at ASC, id ASC LIMIT %s',
+            'ORDER BY change_xid ASC, id ASC LIMIT %s',
             tuple(params),
         )
         has_more = len(rows) > limit
         items = rows[:limit]
+        for item in items:
+            item['change_xid'] = str(item['change_xid'])
         if items:
             last = items[-1]
-            next_cursor = {'since_updated_at': last['updated_at'].isoformat(), 'after_id': last['id']}
-        elif since_dt is not None:
-            next_cursor = {'since_updated_at': since_dt.isoformat(), 'after_id': clean_after_id}
+            next_cursor = {'after_xid': last['change_xid'], 'after_id': last['id']}
+        elif clean_xid is not None:
+            next_cursor = {'after_xid': clean_xid, 'after_id': clean_after_id}
         else:
             next_cursor = None
         return {'items': items, 'has_more': has_more, 'next_cursor': next_cursor}

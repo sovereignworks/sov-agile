@@ -15,5 +15,5 @@ CREATE TRIGGER trg_agent_handoffs_stamp_xid
     BEFORE INSERT OR UPDATE ON agent_handoffs
     FOR EACH ROW EXECUTE FUNCTION agent_handoffs_stamp_xid();
 
-CREATE INDEX idx_agent_handoffs_updated_id
-    ON agent_handoffs (updated_at ASC, id ASC);
+CREATE INDEX idx_agent_handoffs_change_xid_id
+    ON agent_handoffs (change_xid ASC, id ASC);

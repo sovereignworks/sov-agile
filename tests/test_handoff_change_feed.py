@@ -103,7 +103,7 @@ class TestHandoffChangeFeedAndDoorbell(unittest.TestCase):
         self.assertEqual(st, 200)
         hb = rb["result"]
 
-        # Force identical updated_at on h1 & h2 to prove (updated_at, id) tiebreak pagination
+        # Force identical change_xid (same TX) on h1 & h2 to prove (change_xid, id) tiebreak pagination
         with db.connect(DSN) as conn:
             conn.execute(
                 "UPDATE agent_handoffs SET updated_at = %s WHERE id IN (%s, %s)",
@@ -117,7 +117,7 @@ class TestHandoffChangeFeedAndDoorbell(unittest.TestCase):
         for _ in range(5):
             args = {"include_broadcasts": False, "exclude_self_actions": True, "limit": 1}
             if cursor:
-                args["since_updated_at"] = cursor["since_updated_at"]
+                args["after_xid"] = cursor["after_xid"]
                 args["after_id"] = cursor["after_id"]
             st, page_resp = self._rpc(self.helm_tok, "list_handoff_changes", args)
             self.assertEqual(st, 200, page_resp)
@@ -272,7 +272,7 @@ class TestHandoffChangeFeedAndDoorbell(unittest.TestCase):
         conn_a.commit()
         args = {"include_broadcasts": False, "exclude_self_actions": True}
         if cursor:
-            args["since_updated_at"] = cursor["since_updated_at"]
+            args["after_xid"] = cursor["after_xid"]
             if cursor.get("after_id"):
                 args["after_id"] = cursor["after_id"]
         st, after = self._rpc(self.helm_tok, "list_handoff_changes", args)
@@ -280,3 +280,55 @@ class TestHandoffChangeFeedAndDoorbell(unittest.TestCase):
         delivered = set(mid_ids) | {i["id"] for i in after["result"]["items"]}
         self.assertIn(hid_a, delivered)
         self.assertIn(hid_b, delivered)
+
+        # Mirror-image ordering: TX X allocates older xid, TX C holds middle xid open,
+        # TX Y commits younger xid FIRST (earlier timestamp), then TX X inserts/commits (later timestamp)
+        hid_x = f"mir-x-{self.sfx}"
+        hid_y = f"mir-y-{self.sfx}"
+        conn_x = db.connect(DSN)
+        conn_c = db.connect(DSN)
+        self.addCleanup(conn_x.close)
+        self.addCleanup(conn_c.close)
+        conn_x.execute("SELECT pg_current_xact_id()")
+        conn_c.execute("SELECT pg_current_xact_id()")
+        # TX Y inserts and commits first (earlier updated_at, larger xid)
+        with db.connect(DSN) as conn_y:
+            conn_y.execute(
+                "INSERT INTO agent_handoffs (id, sender_id, recipient, topic, body, ref_id) "
+                "VALUES (%s, %s, %s, 'Mirror Y', 'Younger xid earlier ts', %s)",
+                (hid_y, self.neon, self.helm, ref),
+            )
+            conn_y.commit()
+        # TX X inserts and commits second (later updated_at, smaller xid) while TX C stays open
+        conn_x.execute(
+            "INSERT INTO agent_handoffs (id, sender_id, recipient, topic, body, ref_id) "
+            "VALUES (%s, %s, %s, 'Mirror X', 'Older xid later ts', %s)",
+            (hid_x, self.neon, self.helm, ref),
+        )
+        conn_x.commit()
+
+        # Poll while TX C is open: sees Mirror X (xid < C), holds back Mirror Y (xid > C)
+        cur2 = after["result"]["next_cursor"]
+        p1_args = {"include_broadcasts": False, "exclude_self_actions": True}
+        if cur2:
+            p1_args["after_xid"] = cur2["after_xid"]
+            if cur2.get("after_id"):
+                p1_args["after_id"] = cur2["after_id"]
+        st, p1 = self._rpc(self.helm_tok, "list_handoff_changes", p1_args)
+        self.assertEqual(st, 200)
+        p1_ids = [i["id"] for i in p1["result"]["items"]]
+        self.assertIn(hid_x, p1_ids)
+        self.assertNotIn(hid_y, p1_ids)
+
+        # Commit TX C and resume from p1's cursor -> MUST deliver Mirror Y (never skipped!)
+        conn_c.commit()
+        cur3 = p1["result"]["next_cursor"]
+        st, p2 = self._rpc(self.helm_tok, "list_handoff_changes", {
+            "include_broadcasts": False,
+            "exclude_self_actions": True,
+            "after_xid": cur3["after_xid"],
+            "after_id": cur3["after_id"],
+        })
+        self.assertEqual(st, 200)
+        p2_ids = [i["id"] for i in p2["result"]["items"]]
+        self.assertIn(hid_y, p2_ids)
