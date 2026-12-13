@@ -27,22 +27,32 @@ class TestAgentHandoffs(unittest.TestCase):
 
     def setUp(self):
         sfx = uuid4().hex[:8]
+        self.sfx = sfx
         self.mark = f"mark-{sfx}"
         self.neon = f"neon-{sfx}"
-        self.helm = f"helm-{sfx}"
+        self.helm = f"Helm-{sfx}"
         self.other = f"other-{sfx}"
+        self.po = f"po-{sfx}"
         self.tokens = {
             f"tok-mark-{sfx}": {"principal": self.mark, "scope": "human"},
             f"tok-neon-{sfx}": {"principal": self.neon, "scope": "factory"},
             f"tok-helm-{sfx}": {"principal": self.helm, "scope": "factory"},
             f"tok-other-{sfx}": {"principal": self.other, "scope": "factory"},
+            f"tok-po-{sfx}": {"principal": self.po, "scope": "po"},
         }
-        self.mark_tok, self.neon_tok, self.helm_tok, self.other_tok = self.tokens.keys()
+        (
+            self.mark_tok,
+            self.neon_tok,
+            self.helm_tok,
+            self.other_tok,
+            self.po_tok,
+        ) = self.tokens.keys()
         store = AgileStore(DSN)
         store.upsert_principal(self.mark, "human", "Mark")
         store.upsert_principal(self.neon, "agent", "Neon", model_family="google")
         store.upsert_principal(self.helm, "agent", "Helm", model_family="anthropic")
         store.upsert_principal(self.other, "agent", "Other", model_family="openai")
+        store.upsert_principal(self.po, "po", "PO", model_family="openai")
         self.srv = create_server(store, self.tokens, host="127.0.0.1", port=0)
         self.port = self.srv.server_address[1]
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
@@ -71,12 +81,13 @@ class TestAgentHandoffs(unittest.TestCase):
             conn.close()
 
     def test_handoff_post_isolation_reply_and_spoofing_rejection(self):
-        # 1. Neon posts a private handoff to Helm with ref_id and needs_human_approval=True
+        ref_id = f"filmstudio-glb-check-{self.sfx}"
+        # 1. Neon posts a private handoff to mixed-case Helm with unique ref_id
         st, body = self._mcp_call(self.neon_tok, "post_handoff", {
             "recipient": self.helm,
             "topic": "Provision filmstudio caller",
             "body": "Please confirm Bombadil runner path and secret delivery.",
-            "ref_id": "filmstudio-glb-check-01",
+            "ref_id": ref_id,
             "needs_human_approval": True,
         })
         self.assertEqual(st, 200)
@@ -99,25 +110,26 @@ class TestAgentHandoffs(unittest.TestCase):
         })
         self.assertEqual(st, 403)
 
-        # 3. Helm sees the handoff in its inbox; Other cannot snoop private neon->helm handoff
+        # 3. Mixed-case Helm sees its handoff; Other and non-human PO cannot snoop it
         st, body = self._mcp_call(self.helm_tok, "list_handoffs", {
-            "ref_id": "filmstudio-glb-check-01",
+            "ref_id": ref_id,
             "status": "open",
         })
         self.assertEqual(st, 200)
         helm_rows = json.loads(body["result"]["content"][0]["text"])["result"]
         self.assertEqual([r["id"] for r in helm_rows], [handoff["id"]])
 
-        st, body = self._mcp_call(self.other_tok, "list_handoffs", {
-            "ref_id": "filmstudio-glb-check-01",
-        })
-        self.assertEqual(st, 200)
-        other_rows = json.loads(body["result"]["content"][0]["text"])["result"]
-        self.assertEqual(other_rows, [])
+        for non_party_tok in (self.other_tok, self.po_tok):
+            st, body = self._mcp_call(non_party_tok, "list_handoffs", {
+                "ref_id": ref_id,
+            })
+            self.assertEqual(st, 200)
+            rows = json.loads(body["result"]["content"][0]["text"])["result"]
+            self.assertEqual(rows, [])
 
         # 4. Human Mark sees all handoffs cleanly
         st, body = self._mcp_call(self.mark_tok, "list_handoffs", {
-            "ref_id": "filmstudio-glb-check-01",
+            "ref_id": ref_id,
         })
         self.assertEqual(st, 200)
         mark_rows = json.loads(body["result"]["content"][0]["text"])["result"]

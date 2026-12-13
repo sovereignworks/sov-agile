@@ -284,7 +284,9 @@ class GovernanceStoreMixin:
     ) -> dict:
         if not sender_id or not sender_id.strip():
             raise PermissionError('authenticated_principal_required')
-        rec = recipient.strip().lower()
+        rec = recipient.strip()
+        if rec.lower() == 'all':
+            rec = 'all'
         top = topic.strip()
         txt = body.strip()
         if not rec or not top or not txt:
@@ -324,12 +326,13 @@ class GovernanceStoreMixin:
         clauses = ['TRUE']
         params: list = []
         kind = self._lookup_principal_kind(actor_id)
-        if kind not in ('human', 'po'):
+        if kind != 'human':
             clauses.append("(recipient = %s OR recipient = 'all' OR sender_id = %s)")
             params.extend((actor_id, actor_id))
         if recipient is not None:
+            rfilt = recipient.strip()
             clauses.append('recipient = %s')
-            params.append(recipient.strip().lower())
+            params.append('all' if rfilt.lower() == 'all' else rfilt)
         if status is not None:
             clauses.append('status = %s')
             params.append(status)
