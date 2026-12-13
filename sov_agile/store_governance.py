@@ -282,6 +282,7 @@ class GovernanceStoreMixin:
         needs_human_approval: bool = False,
         sender_id: str | None = None,
     ) -> dict:
+        """Record a caller-authenticated handoff to a named principal or 'all'."""
         if not sender_id or not sender_id.strip():
             raise PermissionError('authenticated_principal_required')
         rec = recipient.strip()
