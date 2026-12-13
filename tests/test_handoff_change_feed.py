@@ -168,6 +168,10 @@ class TestHandoffChangeFeedAndDoorbell(unittest.TestCase):
         # 6. Validation & fail-closed unauthenticated rejection (403 on both /v1/rpc and /mcp)
         st, _ = self._rpc(self.helm_tok, "list_handoff_changes", {"after_id": h1["id"]})
         self.assertEqual(st, 400)
+        st, _ = self._rpc(self.helm_tok, "list_handoff_changes", {
+            "since_updated_at": h1["updated_at"], "after_id": h1["id"],
+        })
+        self.assertEqual(st, 400)
         st, _ = self._rpc(self.helm_tok, "list_handoff_changes", {"since_updated_at": "2026-12-13T15:00:00"})
         self.assertEqual(st, 400)
 

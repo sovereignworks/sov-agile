@@ -413,8 +413,8 @@ class GovernanceStoreMixin:
             raise ValueError('invalid_boolean_flag')
         if not actor_id or not actor_id.strip():
             raise PermissionError('authenticated_principal_required')
-        if after_id is not None and after_xid is None and since_updated_at is None:
-            raise ValueError('after_id_requires_cursor')
+        if after_id is not None and after_xid is None:
+            raise ValueError('after_id_requires_after_xid')
         clean_after_id: str | None = None
         if after_id is not None:
             if not isinstance(after_id, str) or not after_id.strip():
@@ -438,12 +438,8 @@ class GovernanceStoreMixin:
             clauses.append('COALESCE(replied_by, sender_id) <> %s')
             params.append(actor_id)
         if since_dt is not None:
-            if clean_xid is None and clean_after_id is not None:
-                clauses.append('(updated_at, id) > (%s, %s)')
-                params.extend((since_dt, clean_after_id))
-            else:
-                clauses.append('updated_at > %s')
-                params.append(since_dt)
+            clauses.append('updated_at > %s')
+            params.append(since_dt)
         if clean_xid is not None and clean_after_id is not None:
             clauses.append('(change_xid, id) > (%s::text::xid8, %s)')
             params.extend((clean_xid, clean_after_id))
