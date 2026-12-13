@@ -19,10 +19,9 @@ class TestAgentHandoffs(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         with db.connect(DSN) as conn:
-            has_principals = (
-                conn.execute("SELECT to_regclass('public.principals')").fetchone()[0]
-                is not None
-            )
+            row = conn.execute("SELECT to_regclass('public.principals') AS reg").fetchone()
+            conn.commit()
+            has_principals = bool(row and row["reg"])
             if not has_principals or (DEFAULT_MIGRATIONS / "0002_agent_handoffs.sql").is_file():
                 migrator.migrate(conn, DEFAULT_MIGRATIONS)
 
