@@ -412,6 +412,142 @@ class TestScopedPlanningItemsPg17(unittest.TestCase):
                 admin_conn.execute(f"REVOKE ALL ON SCHEMA public FROM {role_name}")
                 admin_conn.execute(f"DROP ROLE IF EXISTS {role_name}")
 
+    def test_supersession_invariants_cycles_and_reopen_clearing(self):
+        # 1. Creating an item already in 'superseded' status without a target is rejected
+        st, _ = self._rpc(self.arch_tok, "create_planning_item", {
+            "program_code": self.prog,
+            "kind": "plan",
+            "title": "Bad initial superseded",
+            "body": "Cannot start superseded without target.",
+            "status": "superseded",
+            "idempotency_key": "sup-bad-init",
+        })
+        self.assertEqual(st, 400)
+
+        # Create 3 items in self.prog (A, B, C) and 1 item in self.other_prog (X)
+        ids = {}
+        for label in ("A", "B", "C"):
+            st, body = self._rpc(self.arch_tok, "create_planning_item", {
+                "program_code": self.prog,
+                "kind": "plan",
+                "title": f"Plan {label}",
+                "body": f"Body for {label}",
+                "idempotency_key": f"sup-node-{label}",
+            })
+            self.assertEqual(st, 200)
+            ids[label] = body["result"]["id"]
+        st, other_body = self._rpc(self.neon_tok, "create_planning_item", {
+            "program_code": self.other_prog,
+            "kind": "plan",
+            "title": "Other program plan X",
+            "body": "Must not be usable as supersession target across programs.",
+            "idempotency_key": "sup-node-X",
+        })
+        self.assertEqual(st, 200)
+        other_id = other_body["result"]["id"]
+
+        # 2. Updating status='superseded' without superseded_by is rejected
+        st, _ = self._rpc(self.arch_tok, "update_planning_item", {
+            "program_code": self.prog,
+            "item_id": ids["A"],
+            "expected_version": 1,
+            "status": "superseded",
+        })
+        self.assertEqual(st, 400)
+
+        # 3. Direct self-supersession (A -> A), cross-program target (A -> X), and conflicting status+target are rejected
+        for bad_args in (
+            {"superseded_by": ids["A"]},
+            {"superseded_by": other_id},
+            {"superseded_by": ids["B"], "status": "active"},
+        ):
+            st, _ = self._rpc(self.arch_tok, "update_planning_item", {
+                "program_code": self.prog,
+                "item_id": ids["A"],
+                "expected_version": 1,
+                **bad_args,
+            })
+            self.assertEqual(st, 400, bad_args)
+
+        # 4. Valid chain A -> B succeeds; 2-node cycle B -> A is rejected
+        st, body = self._rpc(self.arch_tok, "update_planning_item", {
+            "program_code": self.prog,
+            "item_id": ids["A"],
+            "expected_version": 1,
+            "superseded_by": ids["B"],
+            "change_note": "A superseded by B",
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(body["result"]["status"], "superseded")
+        self.assertEqual(body["result"]["superseded_by"], ids["B"])
+
+        st, _ = self._rpc(self.arch_tok, "update_planning_item", {
+            "program_code": self.prog,
+            "item_id": ids["B"],
+            "expected_version": 1,
+            "superseded_by": ids["A"],
+        })
+        self.assertEqual(st, 400)
+
+        # 5. Extend chain B -> C succeeds; 3-node cycle C -> A is rejected
+        st, _ = self._rpc(self.arch_tok, "update_planning_item", {
+            "program_code": self.prog,
+            "item_id": ids["B"],
+            "expected_version": 1,
+            "superseded_by": ids["C"],
+            "change_note": "B superseded by C",
+        })
+        self.assertEqual(st, 200)
+
+        st, _ = self._rpc(self.arch_tok, "update_planning_item", {
+            "program_code": self.prog,
+            "item_id": ids["C"],
+            "expected_version": 1,
+            "superseded_by": ids["A"],
+        })
+        self.assertEqual(st, 400)
+
+        # 6. Transitioning A out of 'superseded' clears superseded_by while preserving revision history
+        st, reopened = self._rpc(self.arch_tok, "update_planning_item", {
+            "program_code": self.prog,
+            "item_id": ids["A"],
+            "expected_version": 2,
+            "status": "active",
+            "change_note": "Reopened A",
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(reopened["result"]["status"], "active")
+        self.assertIsNone(reopened["result"]["superseded_by"])
+        st, hist = self._rpc(self.arch_tok, "get_planning_item", {
+            "program_code": self.prog,
+            "item_id": ids["A"],
+            "include_history": True,
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(
+            [(r["version"], r["status"], r["superseded_by"]) for r in hist["result"]["revisions"]],
+            [(1, "draft", None), (2, "superseded", ids["B"]), (3, "active", None)],
+        )
+
+        # Once edge A -> B is cleared, C -> A is acyclic and succeeds
+        st, c_sup = self._rpc(self.arch_tok, "update_planning_item", {
+            "program_code": self.prog,
+            "item_id": ids["C"],
+            "expected_version": 1,
+            "superseded_by": ids["A"],
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(c_sup["result"]["superseded_by"], ids["A"])
+
+        # 7. DB-level CHECK constraints enforce (status='superseded') <=> (superseded_by IS NOT NULL)
+        with psycopg.connect(DSN) as conn:
+            with self.assertRaises(psycopg.errors.CheckViolation):
+                conn.execute("UPDATE planning_items SET status = 'superseded', superseded_by = NULL WHERE id = %s", (ids["A"],))
+            conn.rollback()
+            with self.assertRaises(psycopg.errors.CheckViolation):
+                conn.execute("UPDATE planning_items SET status = 'active', superseded_by = %s WHERE id = %s", (ids["B"], ids["A"]))
+            conn.rollback()
+
 
 if __name__ == "__main__":
     unittest.main()

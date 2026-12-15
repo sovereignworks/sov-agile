@@ -126,6 +126,8 @@ class PlanningStoreMixin:
         prog = _clean_text(program_code, 'program_code', max_len=32)
         clean_kind = _validate_kind(kind)
         clean_status = _validate_status(status)
+        if clean_status == 'superseded':
+            raise ValueError('supersession_requires_target')
         clean_title = _clean_text(title, 'title', max_len=_MAX_TITLE)
         clean_body = _clean_text(body, 'body', max_len=_MAX_BODY)
         clean_rationale = _clean_text(rationale, 'rationale', max_len=_MAX_RATIONALE, required=False)
@@ -229,6 +231,56 @@ class PlanningStoreMixin:
         )
         return [_strip_internal(r) for r in rows]
 
+    def _assert_no_supersession_cycle(self, prog: str, source_id: str, target_id: str) -> None:
+        self._cur.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('planning_sup'), hashtext(%s))",
+            (prog,),
+        )
+        visited = {source_id}
+        cur_id: str | None = target_id
+        first = True
+        while cur_id is not None:
+            rows = self._all(
+                'SELECT id, superseded_by FROM planning_items WHERE id = %s AND program_code = %s FOR SHARE',
+                (cur_id, prog),
+            )
+            if not rows:
+                if first:
+                    raise ValueError('invalid_supersession_target')
+                break
+            first = False
+            nxt = rows[0].get('superseded_by')
+            if nxt in visited:
+                raise ValueError('invalid_supersession_cycle')
+            visited.add(cur_id)
+            cur_id = nxt
+
+    def _apply_supersession_rules(
+        self,
+        updates: dict,
+        *,
+        superseded_by: str | None,
+        current_status: str,
+        current_superseded_by: str | None,
+        prog: str,
+        iid: str,
+    ) -> None:
+        if superseded_by is not None:
+            target_id = _clean_text(superseded_by, 'superseded_by', max_len=64)
+            if target_id == iid:
+                raise ValueError('invalid_supersession_self')
+            if 'status' in updates and updates['status'] != 'superseded':
+                raise ValueError('supersession_requires_superseded_status')
+            self._assert_no_supersession_cycle(prog, iid, target_id)
+            updates['superseded_by'] = target_id
+            updates['status'] = 'superseded'
+            return
+        eff_status = updates.get('status', current_status)
+        if eff_status == 'superseded' and current_superseded_by is None:
+            raise ValueError('supersession_requires_target')
+        if eff_status != 'superseded' and current_superseded_by is not None:
+            updates['superseded_by'] = None
+
     def _validate_planning_updates(
         self,
         *,
@@ -238,6 +290,8 @@ class PlanningStoreMixin:
         status: str | None,
         related_refs: list | None,
         superseded_by: str | None,
+        current_status: str,
+        current_superseded_by: str | None,
         prog: str,
         iid: str,
     ) -> dict:
@@ -252,16 +306,14 @@ class PlanningStoreMixin:
             updates['status'] = _validate_status(status)
         if related_refs is not None:
             updates['related_refs'] = _clean_related_refs(related_refs)
-        if superseded_by is not None:
-            target_id = _clean_text(superseded_by, 'superseded_by', max_len=64)
-            if target_id == iid:
-                raise ValueError('invalid_supersession_self')
-            if not self._all('SELECT id FROM planning_items WHERE id = %s AND program_code = %s FOR SHARE', (target_id, prog)):
-                raise ValueError('invalid_supersession_target')
-            if 'status' in updates and updates['status'] != 'superseded':
-                raise ValueError('supersession_requires_superseded_status')
-            updates['superseded_by'] = target_id
-            updates['status'] = 'superseded'
+        self._apply_supersession_rules(
+            updates,
+            superseded_by=superseded_by,
+            current_status=current_status,
+            current_superseded_by=current_superseded_by,
+            prog=prog,
+            iid=iid,
+        )
         if not updates:
             raise ValueError('no_planning_updates')
         return updates
@@ -304,6 +356,8 @@ class PlanningStoreMixin:
             status=status,
             related_refs=related_refs,
             superseded_by=superseded_by,
+            current_status=row['status'],
+            current_superseded_by=row.get('superseded_by'),
             prog=prog,
             iid=iid,
         )
@@ -312,7 +366,7 @@ class PlanningStoreMixin:
         new_rationale = updates.get('rationale', row['rationale'])
         new_status = updates.get('status', row['status'])
         new_refs = updates.get('related_refs', list(row.get('related_refs') or []))
-        new_sup = updates.get('superseded_by', row.get('superseded_by'))
+        new_sup = updates['superseded_by'] if 'superseded_by' in updates else row.get('superseded_by')
         updated = self._one(
             '''UPDATE planning_items
                SET title = %s, body = %s, rationale = %s, status = %s, related_refs = %s,

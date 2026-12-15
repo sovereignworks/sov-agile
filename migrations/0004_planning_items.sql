@@ -21,6 +21,8 @@ CREATE TABLE planning_items (
     ) STORED,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (superseded_by IS NULL OR superseded_by <> id),
+    CHECK ((status = 'superseded') = (superseded_by IS NOT NULL)),
     UNIQUE (program_code, idempotency_key)
 );
 
@@ -44,6 +46,8 @@ CREATE TABLE planning_item_revisions (
     actor_id TEXT NOT NULL REFERENCES principals(id),
     content_sha256 TEXT NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (superseded_by IS NULL OR superseded_by <> item_id),
+    CHECK ((status = 'superseded') = (superseded_by IS NOT NULL)),
     PRIMARY KEY (item_id, version)
 );
 
