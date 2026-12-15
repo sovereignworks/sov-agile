@@ -13,9 +13,9 @@ import threading
 import unittest
 import urllib.request
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
 
 import psycopg
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from sov_agile import migrator, server
 from sov_agile.store import AgileStore
@@ -33,10 +33,7 @@ def _free_port() -> int:
 
 
 def _dsn_with_role(base_dsn: str, role: str, password: str) -> str:
-    parts = urlsplit(base_dsn)
-    host = parts.hostname or "127.0.0.1"
-    netloc = f"{role}:{password}@{host}:{parts.port}" if parts.port else f"{role}:{password}@{host}"
-    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    return make_conninfo(base_dsn, user=role, password=password)
 
 
 def _render_grant_sql(path: Path, role_name: str) -> list[str]:
@@ -165,6 +162,11 @@ class TestAgileDbRuntimeFixture(unittest.TestCase):
 
     def test_01_privilege_catalog_and_zero_delete_and_future_migration_deny(self) -> None:
         self.assertFalse(self._missing_grants_sql, "ops/agile_runtime_grants.sql missing")
+        kw_dsn = _dsn_with_role("host=127.0.0.1 port=5432 dbname=agile_test user=owner", "rt_u", "rt_p")
+        kw_parsed = conninfo_to_dict(kw_dsn)
+        self.assertEqual(kw_parsed.get("user"), "rt_u")
+        self.assertEqual(kw_parsed.get("password"), "rt_p")
+        self.assertEqual(kw_parsed.get("dbname"), "agile_test")
         with psycopg.connect(self.owner_dsn) as conn:
             role_row = conn.execute(
                 "SELECT rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = %s",

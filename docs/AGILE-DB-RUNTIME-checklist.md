@@ -80,7 +80,10 @@ Every privilege below was audited directly against `migrations/0001..0004` and a
 
 ### Cutover
 - [ ] Apply `ops/agile_runtime_grants.sql` as `sovagile` (or `postgres`) inside a transaction (`-v ON_ERROR_STOP=1 -v runtime_role=sov_agile_runtime`).
-- [ ] Run pre-switch read/write smoke check with `python3 -m sov_agile doctor --dsn-file /etc/sovworks/agile_runtime_dsn` -> expect `ok=true, is_superuser=false, pending=[], missing_views=[]`.
+- [ ] Run pre-switch **read-only** schema/view diagnostic: `python3 -m sov_agile doctor --dsn-file /etc/sovworks/agile_runtime_dsn` -> expect `ok=true, is_superuser=false, pending=[], missing_views=[]` (note: `doctor` executes `SET TRANSACTION READ ONLY` and validates read-only metadata visibility only, NOT write or sequence privileges).
+- [ ] Run pre-switch **reversible write & sequence probe** under `/etc/sovworks/agile_runtime_dsn` inside a rolled-back transaction (and/or run `tests/test_agile_db_runtime_fixture.py` against the restore-drill DB) before switching the service:
+  - Verify `BEGIN; SELECT 1 FROM public.feature_orphans LIMIT 1; INSERT INTO public.agent_handoffs (id, sender_id, recipient, topic, body) VALUES ('probe-rt', 'neon', 'neon', 'probe', 'probe'); SELECT nextval('public.story_events_id_seq'); ROLLBACK;` succeeds (proving `feature_orphans` `SELECT`, `agent_handoffs` `INSERT`, and `story_events_id_seq` `USAGE`; note `nextval` advances sequence counter safely while `ROLLBACK` leaves zero probe rows).
+  - Verify `DELETE FROM stories WHERE id = 'nonexistent'` and `INSERT INTO principals (id, kind, display_name) VALUES ('probe-denied', 'human', 'Denied')` fail with `InsufficientPrivilege`.
 - [ ] Point `sovworks-agile.service` to `/etc/sovworks/agile_runtime_dsn`, `daemon-reload`, restart `sovworks-agile.service`.
 - [ ] Verify live post-cutover:
   - `/health` `200`, `doctor` `ok=true`
