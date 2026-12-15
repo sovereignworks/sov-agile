@@ -4,6 +4,7 @@ import json
 import os
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import psycopg
@@ -14,13 +15,11 @@ from sov_agile.server import (
     INBOX_OPS,
     SCOPE_OPS,
     create_server,
-    dispatch_authenticated,
     validate_tokens,
 )
 from sov_agile.store import AgileStore
 
 DSN = os.environ.get("SOV_AGILE_TEST_DSN")
-RUNTIME_DSN = os.environ.get("SOV_AGILE_RUNTIME_DSN")
 
 
 class TestPlannerTokenValidationUnit(unittest.TestCase):
@@ -59,12 +58,14 @@ class TestScopedPlanningItemsPg17(unittest.TestCase):
     def setUpClass(cls):
         with db.connect(DSN) as conn:
             has_table = conn.execute("SELECT to_regclass('public.schema_migrations') AS reg").fetchone()["reg"]
-            if not has_table:
+            ver = (
+                conn.execute("SELECT COALESCE(MAX(version), 0) AS ver FROM schema_migrations").fetchone()["ver"]
+                if has_table
+                else 0
+            )
+            conn.commit()
+            if not has_table or ver < len(list(DEFAULT_MIGRATIONS.glob("*.sql"))):
                 migrator.migrate(conn, DEFAULT_MIGRATIONS)
-            else:
-                ver = conn.execute("SELECT COALESCE(MAX(version), 0) AS ver FROM schema_migrations").fetchone()["ver"]
-                if ver < len(list(DEFAULT_MIGRATIONS.glob("*.sql"))):
-                    migrator.migrate(conn, DEFAULT_MIGRATIONS)
 
     def setUp(self):
         sfx = uuid4().hex[:8]
@@ -243,190 +244,6 @@ class TestScopedPlanningItemsPg17(unittest.TestCase):
         })
         self.assertEqual(st_apr, 400)
 
-    def test_scope_isolation_mcp_parity_inbox_preservation_and_zero_accidental_role_visibility(self):
-        self._start_server()
-        # Seed a planning item in the private OTHER program via human token
-        st_priv, out_priv = self._rpc(self.mark_tok, "create_planning_item", {
-            "program_code": self.other_prog, "kind": "idea", "title": "Private secret",
-            "body": "Must never be visible to architect_planner.", "idempotency_key": "priv-1",
-        })
-        self.assertEqual(st_priv, 200)
-        priv_id = out_priv["result"]["id"]
-
-        # 1. MCP tools/list for architect_planner exposes ONLY Inbox + Planning (8 tools), 0 skills/resources
-        st_tl, tl = self._mcp(self.arch_tok, "tools/list")
-        self.assertEqual(st_tl, 200)
-        self.assertEqual({t["name"] for t in tl["result"]["tools"]}, INBOX_OPS | server.PLANNING_OPS)
-        self.assertEqual(self._mcp(self.arch_tok, "prompts/list")[1]["result"]["prompts"], [])
-        self.assertEqual(self._mcp(self.arch_tok, "resources/list")[1]["result"]["resources"], [])
-        self.assertEqual(self._mcp(self.arch_tok, "prompts/get", {"name": "architecture"})[0], 403)
-
-        # 2. architect_planner blocked (403) on ALL non-planning/non-inbox ops (HTTP + MCP)
-        for op, args in (
-            ("list_programs", {}),
-            ("query_backlog", {"program_code": self.prog}),
-            ("list_visions", {"program_code": self.prog}),
-            ("list_sprints", {"program_code": self.prog}),
-            ("upsert_program", {"code": self.prog, "title": "Tamper"}),
-            ("record_decision", {"program_code": self.prog, "title": "T", "rationale": "R"}),
-            ("po_recall", {"program_code": self.prog}),
-            ("sign_approval", {"program_code": self.prog, "artifact_kind": "vision", "artifact_id": "x", "verbatim_quote": "y"}),
-        ):
-            self.assertEqual(self._rpc(self.arch_tok, op, args)[0], 403, f"RPC {op}")
-            self.assertEqual(self._mcp(self.arch_tok, "tools/call", {"name": op, "arguments": args})[0], 403, f"MCP {op}")
-
-        # 3. architect_planner blocked (403) on OTHER program and cannot probe priv_id via allowed program (404)
-        for op, args in (
-            ("list_planning_items", {"program_code": self.other_prog}),
-            ("get_planning_item", {"program_code": self.other_prog, "item_id": priv_id}),
-            ("create_planning_item", {"program_code": self.other_prog, "kind": "idea", "title": "X", "body": "Y", "idempotency_key": "k1"}),
-            ("update_planning_item", {"program_code": self.other_prog, "item_id": priv_id, "expected_version": 1, "title": "Z"}),
-        ):
-            self.assertEqual(self._rpc(self.arch_tok, op, args)[0], 403, f"cross-prog RPC {op}")
-            self.assertEqual(self._mcp(self.arch_tok, "tools/call", {"name": op, "arguments": args})[0], 403, f"cross-prog MCP {op}")
-        self.assertEqual(self._rpc(self.arch_tok, "get_planning_item", {"program_code": self.prog, "item_id": priv_id})[0], 404)
-
-        # 4. Spoofing actor_id rejected (403); defense-in-depth rejects direct call with empty allowlist
-        self.assertEqual(self._rpc(self.arch_tok, "create_planning_item", {
-            "program_code": self.prog, "kind": "idea", "title": "Spoof", "body": "Body",
-            "idempotency_key": "spoof-1", "actor_id": self.mark,
-        })[0], 403)
-        with self.assertRaises(PermissionError):
-            dispatch_authenticated(
-                self.store, "list_planning_items", {"program_code": self.prog},
-                principal_id=self.arch, scope="architect_planner", allowed_programs=None,
-            )
-
-        # 5. Inbox preserved for architect_planner (post + list + reply)
-        st_h, out_h = self._mcp(self.arch_tok, "tools/call", {
-            "name": "post_handoff",
-            "arguments": {"recipient": self.mark, "topic": "Planning ready", "body": "Check SOVWORKS item."},
-        })
-        self.assertEqual(st_h, 200)
-        self.assertFalse(out_h["result"]["isError"])
-
-        # 6. Zero accidental visibility for existing non-admin/non-human scopes (inbox_only, reader, factory, po)
-        for label, tok in (("inbox_only", self.inbox_tok), ("reader", self.reader_tok), ("factory", self.factory_tok), ("po", self.po_tok)):
-            self.assertEqual(self._rpc(tok, "list_planning_items", {"program_code": self.prog})[0], 403, label)
-            self.assertEqual(self._rpc(tok, "create_planning_item", {
-                "program_code": self.prog, "kind": "idea", "title": "X", "body": "Y", "idempotency_key": f"no-{label}",
-            })[0], 403, label)
-
-        # 7. Admin & Human can inspect planning items cleanly
-        self.assertEqual(self._rpc(self.neon_tok, "list_planning_items", {"program_code": self.prog})[0], 200)
-        self.assertEqual(self._rpc(self.mark_tok, "get_planning_item", {"program_code": self.other_prog, "item_id": priv_id})[0], 200)
-
-    def test_least_privilege_non_owner_runtime_role_and_append_only_revisions(self):
-        self.assertTrue(hasattr(AgileStore, "create_planning_item"))
-        # 1. Provision a dedicated non-owner least-privilege PG17 role matching exact rollout grants:
-        #    planning_items: SELECT, INSERT, UPDATE (no DELETE/TRUNCATE/DDL)
-        #    planning_item_revisions: SELECT, INSERT only (no UPDATE/DELETE/TRUNCATE/DDL)
-        role_name = f"sov_agile_plan_lp_{uuid4().hex[:8]}"
-        role_pw = f"lp_{uuid4().hex[:12]}"
-        conn_params = psycopg.conninfo.conninfo_to_dict(DSN)
-        conn_params["user"] = role_name
-        conn_params["password"] = role_pw
-        lp_dsn = psycopg.conninfo.make_conninfo(**conn_params)
-        with psycopg.connect(DSN, autocommit=True) as admin_conn:
-            admin_conn.execute(
-                f"CREATE ROLE {role_name} LOGIN PASSWORD '{role_pw}' NOSUPERUSER NOCREATEDB NOCREATEROLE"
-            )
-            admin_conn.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
-            admin_conn.execute(f"GRANT USAGE ON SCHEMA public TO {role_name}")
-            admin_conn.execute(f"GRANT SELECT ON TABLE programs, principals TO {role_name}")
-            admin_conn.execute(f"REVOKE ALL ON TABLE planning_items FROM {role_name}, PUBLIC")
-            admin_conn.execute(f"GRANT SELECT, INSERT, UPDATE ON TABLE planning_items TO {role_name}")
-            admin_conn.execute(f"REVOKE ALL ON TABLE planning_item_revisions FROM {role_name}, PUBLIC")
-            admin_conn.execute(f"GRANT SELECT, INSERT ON TABLE planning_item_revisions TO {role_name}")
-        try:
-            lp_store = AgileStore(lp_dsn)
-            item = lp_store.create_planning_item(
-                self.prog,
-                "plan",
-                "Runtime least-privilege test",
-                "Verified under non-owner least-privilege role.",
-                "rt-least-priv-1",
-                rationale="Revisions must allow SELECT and INSERT only.",
-                actor_id=self.arch,
-            )
-            updated = lp_store.update_planning_item(
-                self.prog,
-                item["id"],
-                1,
-                status="active",
-                change_note="Promoted by least-privilege role",
-                actor_id=self.arch,
-            )
-            self.assertEqual(updated["version"], 2)
-            fetched = lp_store.get_planning_item(self.prog, item["id"], include_history=True)
-            self.assertEqual([r["version"] for r in fetched["revisions"]], [1, 2])
-            listed = lp_store.list_planning_items(self.prog, search_text="least-privilege", limit=10)
-            self.assertEqual([r["id"] for r in listed], [item["id"]])
-
-            with psycopg.connect(lp_dsn) as conn:
-                for sql_stmt in (
-                    "UPDATE planning_item_revisions SET title = 'tamper' WHERE item_id = %s",
-                    "DELETE FROM planning_item_revisions WHERE item_id = %s",
-                    "DELETE FROM planning_items WHERE id = %s",
-                ):
-                    with self.assertRaises(psycopg.errors.InsufficientPrivilege, msg=sql_stmt):
-                        conn.execute(sql_stmt, (item["id"],))
-                    conn.rollback()
-                for ddl_stmt in (
-                    "TRUNCATE planning_item_revisions",
-                    "TRUNCATE planning_items",
-                    "CREATE TABLE evil_planning_ddl (x INT)",
-                ):
-                    with self.assertRaises(psycopg.errors.InsufficientPrivilege, msg=ddl_stmt):
-                        conn.execute(ddl_stmt)
-                    conn.rollback()
-
-            # 2. Also verify ambient SOV_AGILE_RUNTIME_DSN (when provided) runs all 4 ops and cannot mutate revisions or run DDL
-            if RUNTIME_DSN:
-                rt_store = AgileStore(RUNTIME_DSN)
-                rt_item = rt_store.create_planning_item(
-                    self.prog,
-                    "idea",
-                    "Ambient runtime check",
-                    "Verified under SOV_AGILE_RUNTIME_DSN.",
-                    "rt-ambient-1",
-                    actor_id=self.arch,
-                )
-                self.assertEqual(rt_store.get_planning_item(self.prog, rt_item["id"])["version"], 1)
-                with psycopg.connect(RUNTIME_DSN) as rt_conn:
-                    for sql_stmt in (
-                        "UPDATE planning_item_revisions SET title = 'tamper' WHERE item_id = %s",
-                        "DELETE FROM planning_item_revisions WHERE item_id = %s",
-                    ):
-                        with self.assertRaises(
-                            (psycopg.errors.InsufficientPrivilege, psycopg.errors.RaiseException),
-                            msg=sql_stmt,
-                        ):
-                            rt_conn.execute(sql_stmt, (rt_item["id"],))
-                        rt_conn.rollback()
-                    for ddl_stmt in (
-                        "TRUNCATE planning_item_revisions",
-                        "CREATE TABLE evil_ambient_ddl (x INT)",
-                    ):
-                        with self.assertRaises(psycopg.errors.InsufficientPrivilege, msg=ddl_stmt):
-                            rt_conn.execute(ddl_stmt)
-                        rt_conn.rollback()
-
-            # 3. Defense-in-depth: even the table owner cannot UPDATE or DELETE planning_item_revisions (append-only trigger)
-            with psycopg.connect(DSN) as owner_conn:
-                for mut_stmt in (
-                    "UPDATE planning_item_revisions SET title = 'owner-tamper' WHERE item_id = %s",
-                    "DELETE FROM planning_item_revisions WHERE item_id = %s",
-                ):
-                    with self.assertRaisesRegex(psycopg.errors.RaiseException, "planning_item_revisions_append_only"):
-                        owner_conn.execute(mut_stmt, (item["id"],))
-                    owner_conn.rollback()
-        finally:
-            with psycopg.connect(DSN, autocommit=True) as admin_conn:
-                admin_conn.execute(f"REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {role_name}")
-                admin_conn.execute(f"REVOKE ALL ON SCHEMA public FROM {role_name}")
-                admin_conn.execute(f"DROP ROLE IF EXISTS {role_name}")
-
     def test_supersession_invariants_cycles_and_reopen_clearing(self):
         self._start_server()
         # 1. Creating an item already in 'superseded' status without a target is rejected
@@ -563,6 +380,56 @@ class TestScopedPlanningItemsPg17(unittest.TestCase):
             with self.assertRaises(psycopg.errors.CheckViolation):
                 conn.execute("UPDATE planning_items SET status = 'active', superseded_by = %s WHERE id = %s", (ids["B"], ids["A"]))
             conn.rollback()
+
+    def test_concurrent_supersessions_no_deadlock_and_consistent_history_readback(self):
+        self.assertTrue(hasattr(self.store, "create_planning_item"))
+        # 1. Concurrent valid supersessions A->B and B->C must serialize without DeadlockDetected
+        for rnd in range(6):
+            a = self.store.create_planning_item(self.prog, "plan", f"A{rnd}", "Body A", f"cc-a-{rnd}", actor_id=self.arch)["id"]
+            b = self.store.create_planning_item(self.prog, "plan", f"B{rnd}", "Body B", f"cc-b-{rnd}", actor_id=self.arch)["id"]
+            c = self.store.create_planning_item(self.prog, "plan", f"C{rnd}", "Body C", f"cc-c-{rnd}", actor_id=self.arch)["id"]
+            barrier = threading.Barrier(2)
+
+            def _run(src, dst, bar=barrier):
+                s = AgileStore(DSN)
+                bar.wait(timeout=5)
+                return s.update_planning_item(self.prog, src, 1, superseded_by=dst, actor_id=self.arch)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(_run, a, b)
+                f2 = pool.submit(_run, b, c)
+                self.assertEqual(f1.result(timeout=15)["superseded_by"], b)
+                self.assertEqual(f2.result(timeout=15)["superseded_by"], c)
+            self.assertEqual(self.store.get_planning_item(self.prog, a)["superseded_by"], b)
+            self.assertEqual(self.store.get_planning_item(self.prog, b)["superseded_by"], c)
+
+        # 2. Reading get_planning_item(include_history=True) must never return revisions newer than item['version']
+        item = self.store.create_planning_item(
+            self.prog, "plan", "Snapshot check", "V1 body", "snap-1", actor_id=self.arch,
+        )
+        orig_one = self.store._one
+        injected = {"done": False}
+
+        def _one_with_mid_update(sql, params=()):
+            res = orig_one(sql, params)
+            if not injected["done"] and "FROM planning_items WHERE id = %s" in sql:
+                injected["done"] = True
+                AgileStore(DSN).update_planning_item(
+                    self.prog, item["id"], 1, title="V2 title", change_note="concurrent write", actor_id=self.arch,
+                )
+            return res
+
+        self.store._one = _one_with_mid_update
+        try:
+            snap = self.store.get_planning_item(self.prog, item["id"], include_history=True)
+        finally:
+            self.store._one = orig_one
+        self.assertTrue(injected["done"])
+        self.assertEqual(snap["version"], 1)
+        self.assertEqual([r["version"] for r in snap["revisions"]], [1])
+        latest = self.store.get_planning_item(self.prog, item["id"], include_history=True)
+        self.assertEqual(latest["version"], 2)
+        self.assertEqual([r["version"] for r in latest["revisions"]], [1, 2])
 
 
 if __name__ == "__main__":

@@ -79,6 +79,16 @@ def scoped_tool_catalog(scope: str, *, authenticated: bool = True) -> list:
     return [tool for tool in server.tool_catalog() if tool['name'] in allowed]
 
 
+def v1_tools_for_scope(scope: str, *, authenticated: bool = True) -> list:
+    from . import server
+
+    if not authenticated or scope in ('architect_planner', 'inbox_only', 'reader'):
+        return scoped_tool_catalog(scope, authenticated=authenticated)
+    if scope in ('admin', 'human'):
+        return server.tool_catalog()
+    return [tool for tool in server.tool_catalog() if tool['name'] not in server.PLANNING_OPS]
+
+
 def handle_mcp_http(
     store, payload, *, principal_id, scope: str, allowed_programs=None,
 ) -> tuple[int, dict | None]:

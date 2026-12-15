@@ -192,8 +192,8 @@ class PlanningStoreMixin:
         )
         if include_history:
             row['revisions'] = self._all(
-                'SELECT * FROM planning_item_revisions WHERE item_id = %s ORDER BY version ASC',
-                (iid,),
+                'SELECT * FROM planning_item_revisions WHERE item_id = %s AND version <= %s ORDER BY version ASC',
+                (iid, int(row['version'])),
             )
         return row
 
@@ -232,10 +232,6 @@ class PlanningStoreMixin:
         return [_strip_internal(r) for r in rows]
 
     def _assert_no_supersession_cycle(self, prog: str, source_id: str, target_id: str) -> None:
-        self._cur.execute(
-            "SELECT pg_advisory_xact_lock(hashtext('planning_sup'), hashtext(%s))",
-            (prog,),
-        )
         visited = {source_id}
         cur_id: str | None = target_id
         first = True
@@ -343,6 +339,11 @@ class PlanningStoreMixin:
         if type(expected_version) is not int or expected_version < 1:
             raise ValueError('invalid_expected_version')
         note = _clean_text(change_note, 'change_note', max_len=_MAX_CHANGE_NOTE, required=False)
+        if superseded_by is not None:
+            self._cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('planning_sup'), hashtext(%s))",
+                (prog,),
+            )
         row = self._one(
             'SELECT * FROM planning_items WHERE id = %s AND program_code = %s FOR UPDATE',
             (iid, prog),

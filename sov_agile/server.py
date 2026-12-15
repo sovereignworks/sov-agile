@@ -16,7 +16,7 @@ from uuid import UUID
 from psycopg import IntegrityError
 
 from . import __version__
-from .mcp_http import handle_mcp_http, jsonrpc_error
+from .mcp_http import handle_mcp_http, jsonrpc_error, v1_tools_for_scope
 from .store import PRIVACY_RANK, AgileStore
 
 # Findings addressed: shared HTTP/MCP scope enforcement and caller-bound memory.
@@ -415,7 +415,7 @@ def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
             if not self._authenticate():
                 return
             if self.path == '/v1/tools':
-                self._send(200, {'schema_version': 1, 'tools': tool_catalog()})
+                self._send(200, {'schema_version': 1, 'tools': v1_tools_for_scope(self.scope, authenticated=self.principal_id is not None)})
             elif self.path == '/mcp':
                 self._send_empty(405, allow='POST')
             else:
