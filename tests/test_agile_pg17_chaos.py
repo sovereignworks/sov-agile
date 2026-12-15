@@ -110,12 +110,13 @@ class TestAgilePg17Chaos(unittest.TestCase):
     def setUp(self):
         _truncate_tables(DSN)
 
-    def _chain(self, store, tag):
+    def _chain(self, store, tag, *, seed_principal=True):
         code = _uid(tag)
         pool = {'program_code': code, 'code': code, 'title': f'Prog {tag}', 'body': 'vision body', 'authored_by': 'tester', 'actor_id': 'tester', 'rationale': 'chaos', 'name': f'Prog {tag}'}
         prog = _invoke(store.upsert_program, pool)
         pool['program_code'] = prog.get('code', code) if isinstance(prog, dict) else code
-        store.upsert_principal('tester', 'human', 'Tester')
+        if seed_principal:
+            store.upsert_principal('tester', 'human', 'Tester')
         vision = _invoke(store.create_vision, pool)
         pool['vision_id'] = _rid(vision)
         mvp = store.create_mvp(pool['program_code'], pool['vision_id'], pool['title'])
@@ -233,16 +234,18 @@ class TestAgilePg17Chaos(unittest.TestCase):
     def test_least_privilege_runtime_role_cannot_run_ddl_but_runs_all_ops(self):
         if not RUNTIME_DSN:
             self.skipTest('SOV_AGILE_RUNTIME_DSN is not set')
+        # Seed test principal strictly as table owner (runtime role must not require principals INSERT)
+        AgileStore(DSN).upsert_principal('tester', 'human', 'Tester')
         with psycopg.connect(RUNTIME_DSN) as conn:
             with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                 conn.execute('CREATE TABLE evil_ddl (x INT)')
             conn.rollback()
         store = AgileStore(RUNTIME_DSN)
-        pool = self._chain(store, 'leastpriv')
+        pool = self._chain(store, 'leastpriv', seed_principal=False)
         story = self._story(store, pool, 'Least-priv story')
         self.assertTrue(_rid(story))
-        backlog = _first(store, ['query_backlog'], pool)
-        self.assertIsNotNone(backlog)
+        backlog = store.query_backlog(program_code=pool['program_code'], include_orphans=True)
+        self.assertTrue(any(_rid(s) == _rid(story) for s in backlog))
         program_code = pool['program_code']
         store.po_remember(program_code, 'tester', 'turn_summary', 'runtime role works')
         recalled = store.po_recall(program_code, 'tester')
