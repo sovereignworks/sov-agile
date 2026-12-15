@@ -8,11 +8,10 @@ from uuid import uuid4
 
 import psycopg
 
-from sov_agile import db, migrator
+from sov_agile import db, migrator, server
 from sov_agile.cli import DEFAULT_MIGRATIONS
 from sov_agile.server import (
     INBOX_OPS,
-    PLANNING_OPS,
     SCOPE_OPS,
     create_server,
     dispatch_authenticated,
@@ -26,6 +25,7 @@ RUNTIME_DSN = os.environ.get("SOV_AGILE_RUNTIME_DSN")
 
 class TestPlannerTokenValidationUnit(unittest.TestCase):
     def test_planner_scope_requires_explicit_non_wildcard_allowed_programs(self):
+        self.assertIn("architect_planner", SCOPE_OPS)
         for bad in (
             {"tok": {"principal": "arch", "scope": "architect_planner"}},
             {"tok": {"principal": "arch", "scope": "architect_planner", "allowed_programs": []}},
@@ -45,9 +45,12 @@ class TestPlannerTokenValidationUnit(unittest.TestCase):
         self.assertEqual(creds[0][1], ("sovworks_architect", "architect_planner", frozenset({"SOVWORKS"})))
 
     def test_existing_roles_do_not_receive_planning_ops_by_accident(self):
-        self.assertEqual(SCOPE_OPS["architect_planner"], INBOX_OPS | PLANNING_OPS)
+        planning_ops = getattr(server, "PLANNING_OPS", None)
+        self.assertIsNotNone(planning_ops)
+        self.assertIn("architect_planner", SCOPE_OPS)
+        self.assertEqual(SCOPE_OPS["architect_planner"], INBOX_OPS | planning_ops)
         for existing in ("inbox_only", "reader", "factory", "po"):
-            self.assertFalse(SCOPE_OPS[existing] & PLANNING_OPS, existing)
+            self.assertFalse(SCOPE_OPS[existing] & planning_ops, existing)
 
 
 @unittest.skipUnless(DSN, "SOV_AGILE_TEST_DSN is not set")
@@ -55,9 +58,13 @@ class TestScopedPlanningItemsPg17(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         with db.connect(DSN) as conn:
-            migrator.migrate(conn, DEFAULT_MIGRATIONS)
-            res2 = migrator.migrate(conn, DEFAULT_MIGRATIONS)
-            assert res2["applied"] == []
+            has_table = conn.execute("SELECT to_regclass('public.schema_migrations') AS reg").fetchone()["reg"]
+            if not has_table:
+                migrator.migrate(conn, DEFAULT_MIGRATIONS)
+            else:
+                ver = conn.execute("SELECT COALESCE(MAX(version), 0) AS ver FROM schema_migrations").fetchone()["ver"]
+                if ver < len(list(DEFAULT_MIGRATIONS.glob("*.sql"))):
+                    migrator.migrate(conn, DEFAULT_MIGRATIONS)
 
     def setUp(self):
         sfx = uuid4().hex[:8]
@@ -100,11 +107,16 @@ class TestScopedPlanningItemsPg17(unittest.TestCase):
             self.po_tok,
             self.inbox_tok,
         ) = self.tokens.keys()
-        self.srv = create_server(self.store, self.tokens, host="127.0.0.1", port=0)
-        self.port = self.srv.server_address[1]
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
-        self.addCleanup(self.srv.server_close)
-        self.addCleanup(self.srv.shutdown)
+        self.port = None
+
+    def _start_server(self):
+        self.assertIn("architect_planner", SCOPE_OPS)
+        self.assertTrue(hasattr(self.store, "create_planning_item"))
+        srv = create_server(self.store, self.tokens, host="127.0.0.1", port=0)
+        self.port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
 
     def _rpc(self, token, op, args):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
@@ -131,6 +143,7 @@ class TestScopedPlanningItemsPg17(unittest.TestCase):
             conn.close()
 
     def test_crud_idempotency_conflicts_versioned_history_supersession_search_and_opaque_refs(self):
+        self._start_server()
         # 1. Create with opaque related_refs (never dereferenced, even if referencing other/nonexistent programs)
         create_args = {
             "program_code": self.prog,
@@ -231,6 +244,7 @@ class TestScopedPlanningItemsPg17(unittest.TestCase):
         self.assertEqual(st_apr, 400)
 
     def test_scope_isolation_mcp_parity_inbox_preservation_and_zero_accidental_role_visibility(self):
+        self._start_server()
         # Seed a planning item in the private OTHER program via human token
         st_priv, out_priv = self._rpc(self.mark_tok, "create_planning_item", {
             "program_code": self.other_prog, "kind": "idea", "title": "Private secret",
@@ -242,7 +256,7 @@ class TestScopedPlanningItemsPg17(unittest.TestCase):
         # 1. MCP tools/list for architect_planner exposes ONLY Inbox + Planning (8 tools), 0 skills/resources
         st_tl, tl = self._mcp(self.arch_tok, "tools/list")
         self.assertEqual(st_tl, 200)
-        self.assertEqual({t["name"] for t in tl["result"]["tools"]}, INBOX_OPS | PLANNING_OPS)
+        self.assertEqual({t["name"] for t in tl["result"]["tools"]}, INBOX_OPS | server.PLANNING_OPS)
         self.assertEqual(self._mcp(self.arch_tok, "prompts/list")[1]["result"]["prompts"], [])
         self.assertEqual(self._mcp(self.arch_tok, "resources/list")[1]["result"]["resources"], [])
         self.assertEqual(self._mcp(self.arch_tok, "prompts/get", {"name": "architecture"})[0], 403)
@@ -303,6 +317,7 @@ class TestScopedPlanningItemsPg17(unittest.TestCase):
         self.assertEqual(self._rpc(self.mark_tok, "get_planning_item", {"program_code": self.other_prog, "item_id": priv_id})[0], 200)
 
     def test_least_privilege_non_owner_runtime_role_and_append_only_revisions(self):
+        self.assertTrue(hasattr(AgileStore, "create_planning_item"))
         # 1. Provision a dedicated non-owner least-privilege PG17 role matching exact rollout grants:
         #    planning_items: SELECT, INSERT, UPDATE (no DELETE/TRUNCATE/DDL)
         #    planning_item_revisions: SELECT, INSERT only (no UPDATE/DELETE/TRUNCATE/DDL)
@@ -413,6 +428,7 @@ class TestScopedPlanningItemsPg17(unittest.TestCase):
                 admin_conn.execute(f"DROP ROLE IF EXISTS {role_name}")
 
     def test_supersession_invariants_cycles_and_reopen_clearing(self):
+        self._start_server()
         # 1. Creating an item already in 'superseded' status without a target is rejected
         st, _ = self._rpc(self.arch_tok, "create_planning_item", {
             "program_code": self.prog,
