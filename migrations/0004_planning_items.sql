@@ -46,3 +46,16 @@ CREATE TABLE planning_item_revisions (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (item_id, version)
 );
+
+CREATE FUNCTION planning_item_revisions_immutable() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'planning_item_revisions_append_only';
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_planning_item_revisions_immutable
+    BEFORE UPDATE OR DELETE ON planning_item_revisions
+    FOR EACH ROW EXECUTE FUNCTION planning_item_revisions_immutable();
+
+REVOKE DELETE, TRUNCATE ON TABLE planning_items FROM PUBLIC;
+REVOKE UPDATE, DELETE, TRUNCATE ON TABLE planning_item_revisions FROM PUBLIC;

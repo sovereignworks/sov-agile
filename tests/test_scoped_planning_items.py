@@ -6,6 +6,8 @@ import threading
 import unittest
 from uuid import uuid4
 
+import psycopg
+
 from sov_agile import db, migrator
 from sov_agile.cli import DEFAULT_MIGRATIONS
 from sov_agile.server import (
@@ -19,6 +21,7 @@ from sov_agile.server import (
 from sov_agile.store import AgileStore
 
 DSN = os.environ.get("SOV_AGILE_TEST_DSN")
+RUNTIME_DSN = os.environ.get("SOV_AGILE_RUNTIME_DSN")
 
 
 class TestPlannerTokenValidationUnit(unittest.TestCase):
@@ -298,6 +301,116 @@ class TestScopedPlanningItemsPg17(unittest.TestCase):
         # 7. Admin & Human can inspect planning items cleanly
         self.assertEqual(self._rpc(self.neon_tok, "list_planning_items", {"program_code": self.prog})[0], 200)
         self.assertEqual(self._rpc(self.mark_tok, "get_planning_item", {"program_code": self.other_prog, "item_id": priv_id})[0], 200)
+
+    def test_least_privilege_non_owner_runtime_role_and_append_only_revisions(self):
+        # 1. Provision a dedicated non-owner least-privilege PG17 role matching exact rollout grants:
+        #    planning_items: SELECT, INSERT, UPDATE (no DELETE/TRUNCATE/DDL)
+        #    planning_item_revisions: SELECT, INSERT only (no UPDATE/DELETE/TRUNCATE/DDL)
+        role_name = f"sov_agile_plan_lp_{uuid4().hex[:8]}"
+        role_pw = f"lp_{uuid4().hex[:12]}"
+        conn_params = psycopg.conninfo.conninfo_to_dict(DSN)
+        conn_params["user"] = role_name
+        conn_params["password"] = role_pw
+        lp_dsn = psycopg.conninfo.make_conninfo(**conn_params)
+        with psycopg.connect(DSN, autocommit=True) as admin_conn:
+            admin_conn.execute(
+                f"CREATE ROLE {role_name} LOGIN PASSWORD '{role_pw}' NOSUPERUSER NOCREATEDB NOCREATEROLE"
+            )
+            admin_conn.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+            admin_conn.execute(f"GRANT USAGE ON SCHEMA public TO {role_name}")
+            admin_conn.execute(f"GRANT SELECT ON TABLE programs, principals TO {role_name}")
+            admin_conn.execute(f"REVOKE ALL ON TABLE planning_items FROM {role_name}, PUBLIC")
+            admin_conn.execute(f"GRANT SELECT, INSERT, UPDATE ON TABLE planning_items TO {role_name}")
+            admin_conn.execute(f"REVOKE ALL ON TABLE planning_item_revisions FROM {role_name}, PUBLIC")
+            admin_conn.execute(f"GRANT SELECT, INSERT ON TABLE planning_item_revisions TO {role_name}")
+        try:
+            lp_store = AgileStore(lp_dsn)
+            item = lp_store.create_planning_item(
+                self.prog,
+                "plan",
+                "Runtime least-privilege test",
+                "Verified under non-owner least-privilege role.",
+                "rt-least-priv-1",
+                rationale="Revisions must allow SELECT and INSERT only.",
+                actor_id=self.arch,
+            )
+            updated = lp_store.update_planning_item(
+                self.prog,
+                item["id"],
+                1,
+                status="active",
+                change_note="Promoted by least-privilege role",
+                actor_id=self.arch,
+            )
+            self.assertEqual(updated["version"], 2)
+            fetched = lp_store.get_planning_item(self.prog, item["id"], include_history=True)
+            self.assertEqual([r["version"] for r in fetched["revisions"]], [1, 2])
+            listed = lp_store.list_planning_items(self.prog, search_text="least-privilege", limit=10)
+            self.assertEqual([r["id"] for r in listed], [item["id"]])
+
+            with psycopg.connect(lp_dsn) as conn:
+                for sql_stmt in (
+                    "UPDATE planning_item_revisions SET title = 'tamper' WHERE item_id = %s",
+                    "DELETE FROM planning_item_revisions WHERE item_id = %s",
+                    "DELETE FROM planning_items WHERE id = %s",
+                ):
+                    with self.assertRaises(psycopg.errors.InsufficientPrivilege, msg=sql_stmt):
+                        conn.execute(sql_stmt, (item["id"],))
+                    conn.rollback()
+                for ddl_stmt in (
+                    "TRUNCATE planning_item_revisions",
+                    "TRUNCATE planning_items",
+                    "CREATE TABLE evil_planning_ddl (x INT)",
+                ):
+                    with self.assertRaises(psycopg.errors.InsufficientPrivilege, msg=ddl_stmt):
+                        conn.execute(ddl_stmt)
+                    conn.rollback()
+
+            # 2. Also verify ambient SOV_AGILE_RUNTIME_DSN (when provided) runs all 4 ops and cannot mutate revisions or run DDL
+            if RUNTIME_DSN:
+                rt_store = AgileStore(RUNTIME_DSN)
+                rt_item = rt_store.create_planning_item(
+                    self.prog,
+                    "idea",
+                    "Ambient runtime check",
+                    "Verified under SOV_AGILE_RUNTIME_DSN.",
+                    "rt-ambient-1",
+                    actor_id=self.arch,
+                )
+                self.assertEqual(rt_store.get_planning_item(self.prog, rt_item["id"])["version"], 1)
+                with psycopg.connect(RUNTIME_DSN) as rt_conn:
+                    for sql_stmt in (
+                        "UPDATE planning_item_revisions SET title = 'tamper' WHERE item_id = %s",
+                        "DELETE FROM planning_item_revisions WHERE item_id = %s",
+                    ):
+                        with self.assertRaises(
+                            (psycopg.errors.InsufficientPrivilege, psycopg.errors.RaiseException),
+                            msg=sql_stmt,
+                        ):
+                            rt_conn.execute(sql_stmt, (rt_item["id"],))
+                        rt_conn.rollback()
+                    for ddl_stmt in (
+                        "TRUNCATE planning_item_revisions",
+                        "CREATE TABLE evil_ambient_ddl (x INT)",
+                    ):
+                        with self.assertRaises(psycopg.errors.InsufficientPrivilege, msg=ddl_stmt):
+                            rt_conn.execute(ddl_stmt)
+                        rt_conn.rollback()
+
+            # 3. Defense-in-depth: even the table owner cannot UPDATE or DELETE planning_item_revisions (append-only trigger)
+            with psycopg.connect(DSN) as owner_conn:
+                for mut_stmt in (
+                    "UPDATE planning_item_revisions SET title = 'owner-tamper' WHERE item_id = %s",
+                    "DELETE FROM planning_item_revisions WHERE item_id = %s",
+                ):
+                    with self.assertRaisesRegex(psycopg.errors.RaiseException, "planning_item_revisions_append_only"):
+                        owner_conn.execute(mut_stmt, (item["id"],))
+                    owner_conn.rollback()
+        finally:
+            with psycopg.connect(DSN, autocommit=True) as admin_conn:
+                admin_conn.execute(f"REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {role_name}")
+                admin_conn.execute(f"REVOKE ALL ON SCHEMA public FROM {role_name}")
+                admin_conn.execute(f"DROP ROLE IF EXISTS {role_name}")
 
 
 if __name__ == "__main__":
