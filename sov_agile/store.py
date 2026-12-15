@@ -15,17 +15,20 @@ from .store_governance import (
     GovernanceStoreMixin,
     atomic,
 )
+from .store_planning import PLANNING_KINDS, PLANNING_STATUSES, PlanningStoreMixin
 
 __all__ = [
     "APPROVAL_TABLES",
     "ARTIFACT_FIELDS",
+    "PLANNING_KINDS",
+    "PLANNING_STATUSES",
     "PRIVACY_RANK",
     "STORY_TRANSITIONS",
     "AgileStore",
 ]
 
 
-class AgileStore(GovernanceStoreMixin):
+class AgileStore(PlanningStoreMixin, GovernanceStoreMixin):
     def __init__(self, dsn_or_conn):
         self._source = dsn_or_conn
         self._lock = RLock()

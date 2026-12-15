@@ -1,6 +1,7 @@
 """Authenticated HTTP action endpoint and MCP-compatible tool catalog."""
 import json
 import math
+import re
 from datetime import date, datetime
 from decimal import Decimal
 from hmac import compare_digest
@@ -33,10 +34,15 @@ OPERATIONS = (
     'record_review_merge', 'record_observation', 'propose_feedback_story',
     'po_remember', 'po_recall',
     'post_handoff', 'list_handoffs', 'list_handoff_changes', 'reply_handoff',
+    'create_planning_item', 'get_planning_item', 'list_planning_items', 'update_planning_item',
 )
 INBOX_OPS = frozenset((
     'list_handoffs', 'list_handoff_changes', 'post_handoff', 'reply_handoff',
 ))
+PLANNING_OPS = frozenset((
+    'create_planning_item', 'get_planning_item', 'list_planning_items', 'update_planning_item',
+))
+_PROGRAM_CODE_RE = re.compile(r'^[A-Z0-9][A-Z0-9_-]{1,31}$')
 READ_OPS = frozenset((
     'list_programs', 'list_visions', 'list_mvps', 'list_sprints', 'list_sprint_stories',
     'story_history', 'query_backlog', 'lint_story', 'artifact_content_sha256', 'po_recall',
@@ -44,6 +50,7 @@ READ_OPS = frozenset((
 ))
 SCOPE_OPS = {
     'inbox_only': INBOX_OPS,
+    'architect_planner': INBOX_OPS | PLANNING_OPS,
     'reader': READ_OPS,
     'factory': READ_OPS | frozenset((
         'transition_story', 'pause_sprint', 'record_evidence', 'record_delivery', 'request_review',
@@ -60,10 +67,10 @@ SCOPE_OPS = {
     'admin': frozenset(OPERATIONS) - {'sign_approval'},
 }
 ALLOWED_SCOPES_BY_KIND = {
-    'human': frozenset(('human', 'admin', 'po', 'factory', 'reader', 'inbox_only')),
+    'human': frozenset(('human', 'admin', 'po', 'factory', 'reader', 'inbox_only', 'architect_planner')),
     'service': frozenset(('admin', 'factory', 'reader', 'inbox_only')),
-    'po': frozenset(('po', 'reader', 'inbox_only')),
-    'agent': frozenset(('factory', 'reader', 'inbox_only')),
+    'po': frozenset(('po', 'reader', 'inbox_only', 'architect_planner')),
+    'agent': frozenset(('factory', 'reader', 'inbox_only', 'architect_planner')),
 }
 IDENTITY_FIELDS = (
     'authored_by', 'actor_id', 'recorded_by', 'delivered_by',
@@ -129,7 +136,7 @@ def _validate_args(op, args):
         if not valid:
             raise ValueError('invalid_argument_type')
         if (
-            name in ('ordered_story_ids', 'story_ids', 'evidence_ids', 'labels')
+            name in ('ordered_story_ids', 'story_ids', 'evidence_ids', 'labels', 'related_refs')
             and any(not isinstance(item, str) for item in value)
         ):
             raise ValueError('invalid_array_item')
@@ -159,6 +166,21 @@ def dispatch_op(store: AgileStore, op: str, args: dict) -> dict:
     return {'schema_version': 1, 'ok': True, 'result': _jsonable(result)}
 
 
+def _validate_allowed_programs(raw, *, required: bool) -> frozenset[str] | None:
+    if raw is None:
+        if required:
+            raise ValueError('planner_requires_explicit_allowed_programs')
+        return None
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise ValueError('invalid_allowed_programs')
+    out: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not _PROGRAM_CODE_RE.fullmatch(item):
+            raise ValueError('invalid_allowed_programs')
+        out.add(item)
+    return frozenset(out)
+
+
 def validate_tokens(tokens):
     if not isinstance(tokens, dict):
         raise ValueError('invalid_tokens')  # noqa: TRY004
@@ -166,17 +188,22 @@ def validate_tokens(tokens):
     for secret, entry in tokens.items():
         if not isinstance(secret, str) or not secret.strip():
             raise ValueError('invalid_tokens')
+        allowed_programs: frozenset[str] | None = None
         if isinstance(entry, str):
             principal, scope = entry, None
-        elif isinstance(entry, dict) and set(entry) == {'principal', 'scope'}:
+        elif isinstance(entry, dict) and {'principal', 'scope'} <= set(entry) <= {'principal', 'scope', 'allowed_programs'}:
             principal, scope = entry['principal'], entry['scope']
             if not isinstance(scope, str) or scope not in SCOPE_OPS:
                 raise ValueError('invalid_tokens')
+            allowed_programs = _validate_allowed_programs(
+                entry.get('allowed_programs'),
+                required=(scope == 'architect_planner'),
+            )
         else:
             raise ValueError('invalid_tokens')
         if not isinstance(principal, str) or not principal.strip():
             raise ValueError('invalid_tokens')
-        credentials.append((secret.encode('utf-8'), (principal, scope)))
+        credentials.append((secret.encode('utf-8'), (principal, scope, allowed_programs)))
     return tuple(credentials)
 
 
@@ -193,7 +220,7 @@ def match_token(candidate, credentials):
 
 
 def resolve_identity(store, identity):
-    principal_id, scope = identity
+    principal_id, scope = identity[0], identity[1]
     kind = store._principal_kind(principal_id)
     if scope is None:
         scope = {'human': 'human', 'po': 'po', 'agent': 'factory',
@@ -224,7 +251,17 @@ def _bind_identity(op, args, principal_id, scope='reader'):
             args[name] = principal_id
 
 
-def dispatch_authenticated(store, op, args, *, principal_id, scope):
+def _enforce_program_allowlist(op, bound, *, scope, allowed_programs):
+    if scope == 'architect_planner' and not allowed_programs:
+        raise PermissionError('planner_program_allowlist_required')
+    if allowed_programs is None or op in INBOX_OPS:
+        return
+    prog = bound.get('program_code')
+    if not isinstance(prog, str) or prog not in allowed_programs:
+        raise PermissionError('program_not_allowed')
+
+
+def dispatch_authenticated(store, op, args, *, principal_id, scope, allowed_programs=None):
     if op == 'sign_approval' and scope != 'human':
         raise PermissionError('human_scope_required')
     _enforce_scope(op, scope)
@@ -232,6 +269,7 @@ def dispatch_authenticated(store, op, args, *, principal_id, scope):
         raise ValueError('args_must_be_object')  # noqa: TRY004
     bound = dict(args)
     _bind_identity(op, bound, principal_id, scope)
+    _enforce_program_allowlist(op, bound, scope=scope, allowed_programs=allowed_programs)
     if op == 'po_recall':
         ceiling = store._principal_privacy_ceiling(principal_id)
         requested = bound.get('max_privacy_tier')
@@ -325,7 +363,7 @@ def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
             self.wfile.write(data)
 
         def _authenticate(self):
-            self.principal_id, self.scope = None, 'reader'
+            self.principal_id, self.scope, self.allowed_programs = None, 'reader', None
             if not credentials and allow_unauthenticated:
                 return True
             headers = self.headers.get_all('Authorization', [])
@@ -335,6 +373,7 @@ def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
                 if scheme.lower() != 'bearer' or not separator:
                     raise PermissionError('invalid_token')
                 self.principal_id, self.scope = resolve_identity(store, identity)
+                self.allowed_programs = identity[2] if len(identity) > 2 else None
             except (PermissionError, ValueError, LookupError):
                 self._send(401, {'ok': False, 'error': 'unauthorized'})
                 return False
@@ -399,7 +438,8 @@ def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
             if payload is _PAYLOAD_REJECTED:
                 return
             status, response = handle_mcp_http(
-                store, payload, principal_id=self.principal_id, scope=self.scope)
+                store, payload, principal_id=self.principal_id, scope=self.scope,
+                allowed_programs=self.allowed_programs)
             if response is None:
                 self._send_empty(status)
             else:
@@ -426,8 +466,10 @@ def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
                         raise PermissionError('authenticated_principal_required')
                     result = dispatch_op(store, op, args)
                 else:
-                    result = dispatch_authenticated(store, op, args,
-                        principal_id=self.principal_id, scope=self.scope)
+                    result = dispatch_authenticated(
+                        store, op, args,
+                        principal_id=self.principal_id, scope=self.scope,
+                        allowed_programs=self.allowed_programs)
                 result['correlation_id'] = correlation
                 self._send(200, result)
             except (BrokenPipeError, ConnectionResetError):

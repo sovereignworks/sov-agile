@@ -27,6 +27,7 @@ SKILL_CATALOG = {
 
 SCOPE_SKILLS = {
     'inbox_only': frozenset(),
+    'architect_planner': frozenset(),
     'reader': frozenset(('review', 'council', 'oracle', 'security_scan')),
     'factory': frozenset(('author', 'review', 'oracle')),
     'po': frozenset(SKILL_CATALOG.keys()),
@@ -78,7 +79,9 @@ def scoped_tool_catalog(scope: str, *, authenticated: bool = True) -> list:
     return [tool for tool in server.tool_catalog() if tool['name'] in allowed]
 
 
-def handle_mcp_http(store, payload, *, principal_id, scope: str) -> tuple[int, dict | None]:
+def handle_mcp_http(
+    store, payload, *, principal_id, scope: str, allowed_programs=None,
+) -> tuple[int, dict | None]:
     """Handle one decoded JSON-RPC 2.0 MCP message over HTTP.
 
     Returns (http_status, response_dict_or_None). Notifications return (202, None).
@@ -177,7 +180,8 @@ def handle_mcp_http(store, payload, *, principal_id, scope: str) -> tuple[int, d
                 result = server.dispatch_op(store, op, args)
             else:
                 result = server.dispatch_authenticated(
-                    store, op, args, principal_id=principal_id, scope=scope)
+                    store, op, args, principal_id=principal_id, scope=scope,
+                    allowed_programs=allowed_programs)
         except PermissionError:
             return 403, jsonrpc_error(identifier, -32003, 'forbidden')
         except (ValueError, KeyError):
