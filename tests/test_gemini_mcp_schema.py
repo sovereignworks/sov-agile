@@ -59,6 +59,13 @@ class TestGeminiMcpSchemaCompatibility(unittest.TestCase):
         self.assertNotIn("sign_approval", factory_names)
 
     def test_runtime_validation_preserved_for_array_arguments(self) -> None:
+        by_name = {t["name"]: (t.get("inputSchema") or {}).get("properties") or {} for t in server.tool_catalog()}
+        for tool_name, param_name in (("record_delivery", "evidence_ids"), ("record_review_verdict", "findings")):
+            self.assertEqual(
+                by_name[tool_name][param_name].get("items"),
+                {"type": "string"},
+                f"advertised schema for {tool_name}.{param_name} must match runtime string-array validation",
+            )
         server._validate_args("record_delivery", {
             "story_id": "s1", "repo": "r", "commit_sha": "a" * 40, "environment": "local",
             "evidence_ids": ["e1", "e2"],
@@ -70,6 +77,11 @@ class TestGeminiMcpSchemaCompatibility(unittest.TestCase):
             server._validate_args("record_delivery", {
                 "story_id": "s1", "repo": "r", "commit_sha": "a" * 40, "environment": "local",
                 "evidence_ids": [123],
+            })
+        with self.assertRaises(ValueError):
+            server._validate_args("record_review_verdict", {
+                "review_id": "rv1", "reviewer_id": "sovworks-review", "verdict": "approved", "summary": "ok",
+                "findings": "not-a-list",
             })
 
 
