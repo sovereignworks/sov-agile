@@ -92,6 +92,16 @@ def _parameters(op):
         getattr(AgileStore, op)).parameters.items() if name != 'self'}
 
 
+ARRAY_ITEM_SCHEMAS = {
+    'ordered_story_ids': {'type': 'string'},
+    'story_ids': {'type': 'string'},
+    'evidence_ids': {'type': 'string'},
+    'labels': {'type': 'string'},
+    'related_refs': {'type': 'string'},
+    'findings': {'type': 'string'},
+}
+
+
 def tool_catalog() -> list:
     tools = []
     for op in OPERATIONS:
@@ -103,6 +113,8 @@ def tool_catalog() -> list:
             kind = JSON_TYPES[_base_type(parameter.annotation)]
             is_auto = name in auto_bound
             field = {'type': [kind, 'null'] if (parameter.default is None or is_auto) else kind}
+            if kind == 'array':
+                field['items'] = dict(ARRAY_ITEM_SCHEMAS.get(name, {'type': 'string'}))
             if parameter.default is Parameter.empty and not is_auto:
                 required.append(name)
             elif parameter.default is not Parameter.empty:
