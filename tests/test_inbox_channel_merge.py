@@ -26,13 +26,16 @@ class TestInboxChannelMergeValidation(unittest.TestCase):
             validate_tokens({
                 "tok-a": {"principal": "hqops", "scope": "inbox_count_only", "count_recipients": ["bad!"]},
             })
-        creds = validate_tokens({
-            "tok-a": {
-                "principal": "hqops",
-                "scope": "inbox_count_only",
-                "count_recipients": ["architect", "hq"],
-            },
-        })
+        try:
+            creds = validate_tokens({
+                "tok-a": {
+                    "principal": "hqops",
+                    "scope": "inbox_count_only",
+                    "count_recipients": ["architect", "hq"],
+                },
+            })
+        except ValueError as exc:
+            self.fail(f"inbox_count_only token config rejected: {exc}")
         self.assertEqual(creds[0][1][3], frozenset({"sovworks_architect", "hq"}))
 
 
@@ -55,13 +58,9 @@ class TestInboxChannelMergePG17(unittest.TestCase):
             f"tok-mark-{sfx}": {"principal": self.mark, "scope": "human"},
             f"tok-snd-{sfx}": {"principal": self.sender, "scope": "inbox_only"},
             f"tok-tgt-{sfx}": {"principal": self.target, "scope": "reader"},
-            f"tok-hqops-{sfx}": {
-                "principal": self.hqops,
-                "scope": "inbox_count_only",
-                "count_recipients": [self.target],
-            },
         }
-        self.mark_tok, self.snd_tok, self.tgt_tok, self.hqops_tok = self.tokens.keys()
+        self.mark_tok, self.snd_tok, self.tgt_tok = self.tokens.keys()
+        self.hqops_tok = f"tok-hqops-{sfx}"
         self.store = AgileStore(DSN)
         self.store.upsert_principal(self.mark, "human", "Mark")
         self.store.upsert_principal(self.sender, "agent", "Sender", model_family="google")
@@ -213,34 +212,56 @@ class TestInboxChannelMergePG17(unittest.TestCase):
         })
         self.assertEqual(st, 200)
 
-        # Tool catalog exposes ONLY handoff_count
-        st, tools_resp = self._get("/v1/tools", self.hqops_tok)
-        self.assertEqual(st, 200)
-        self.assertEqual([t["name"] for t in tools_resp["tools"]], ["handoff_count"])
+        hqops_tokens = {
+            self.hqops_tok: {
+                "principal": self.hqops,
+                "scope": "inbox_count_only",
+                "count_recipients": [self.target],
+            },
+        }
+        try:
+            ops_srv = create_server(self.store, hqops_tokens, host="127.0.0.1", port=0)
+        except ValueError as exc:
+            self.fail(f"inbox_count_only server rejected valid allowlist: {exc}")
+        ops_port = ops_srv.server_address[1]
+        ops_thread = threading.Thread(target=ops_srv.serve_forever, daemon=True)
+        ops_thread.start()
+        self.addCleanup(ops_thread.join, 3.0)
+        self.addCleanup(ops_srv.server_close)
+        self.addCleanup(ops_srv.shutdown)
+        saved_port = self.port
+        try:
+            self.port = ops_port
+            # Tool catalog exposes ONLY handoff_count
+            st, tools_resp = self._get("/v1/tools", self.hqops_tok)
+            self.assertEqual(st, 200)
+            self.assertEqual([t["name"] for t in tools_resp["tools"]], ["handoff_count"])
 
-        # Authorized count returns metadata only
-        st, cnt = self._rpc(self.hqops_tok, "handoff_count", {"recipient": self.target})
-        self.assertEqual(st, 200)
-        self.assertEqual(cnt["result"], {
-            "recipient": self.target, "open": 2, "acked": 0, "replied": 1, "closed": 0, "unread": 2,
-        })
-        self.assertNotIn("Secret body", json.dumps(cnt))
+            # Authorized count returns metadata only
+            st, cnt = self._rpc(self.hqops_tok, "handoff_count", {"recipient": self.target})
+            self.assertEqual(st, 200)
+            self.assertEqual(cnt["result"], {
+                "recipient": self.target, "open": 2, "acked": 0, "replied": 1, "closed": 0, "unread": 2,
+            })
+            self.assertNotIn("Secret body", json.dumps(cnt))
 
-        # MCP parity
-        st, mcnt = self._mcp(self.hqops_tok, "handoff_count", {"recipient": self.target})
-        self.assertEqual(st, 200)
-        self.assertFalse(mcnt["result"]["isError"])
-        self.assertEqual(json.loads(mcnt["result"]["content"][0]["text"])["result"]["unread"], 2)
+            # MCP parity
+            st, mcnt = self._mcp(self.hqops_tok, "handoff_count", {"recipient": self.target})
+            self.assertEqual(st, 200)
+            self.assertFalse(mcnt["result"]["isError"])
+            self.assertEqual(json.loads(mcnt["result"]["content"][0]["text"])["result"]["unread"], 2)
 
-        # Denied: other recipients, omitted recipient, read/write inbox ops, SSE stream
-        self.assertEqual(self._rpc(self.hqops_tok, "handoff_count", {"recipient": self.sender})[0], 403)
-        self.assertEqual(self._rpc(self.hqops_tok, "handoff_count", {})[0], 403)
-        self.assertEqual(self._rpc(self.hqops_tok, "list_handoffs", {})[0], 403)
-        self.assertEqual(self._rpc(self.hqops_tok, "post_handoff", {
-            "recipient": self.target, "topic": "X", "body": "Y",
-        })[0], 403)
-        self.assertEqual(self._rpc(self.hqops_tok, "query_backlog", {})[0], 403)
-        self.assertEqual(self._get(f"/v1/inbox/stream?recipient={self.target}", self.hqops_tok)[0], 403)
+            # Denied: other recipients, omitted recipient, read/write inbox ops, SSE stream
+            self.assertEqual(self._rpc(self.hqops_tok, "handoff_count", {"recipient": self.sender})[0], 403)
+            self.assertEqual(self._rpc(self.hqops_tok, "handoff_count", {})[0], 403)
+            self.assertEqual(self._rpc(self.hqops_tok, "list_handoffs", {})[0], 403)
+            self.assertEqual(self._rpc(self.hqops_tok, "post_handoff", {
+                "recipient": self.target, "topic": "X", "body": "Y",
+            })[0], 403)
+            self.assertEqual(self._rpc(self.hqops_tok, "query_backlog", {})[0], 403)
+            self.assertEqual(self._get(f"/v1/inbox/stream?recipient={self.target}", self.hqops_tok)[0], 403)
+        finally:
+            self.port = saved_port
 
         # reader caller can count self, not another recipient; inbox_only stays unchanged
         st, self_cnt = self._rpc(self.tgt_tok, "handoff_count", {})
