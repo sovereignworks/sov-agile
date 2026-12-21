@@ -6,6 +6,11 @@ from datetime import datetime
 from psycopg.types.json import Jsonb
 
 from .db import connect, transaction
+from .inbox_policy import (
+    fetch_handoff_counts,
+    reject_secret_text,
+    validate_active_recipient,
+)
 
 _INVALIDATED = object()
 STORY_TRANSITIONS = {
@@ -291,10 +296,12 @@ class GovernanceStoreMixin:
         txt = body.strip()
         if not rec or not top or not txt:
             raise ValueError('invalid_handoff_fields')
+        reject_secret_text(('topic', top), ('body', txt))
+        canonical_rec = validate_active_recipient(self._cur, rec)
         return self._insert(
             'agent_handoffs',
             sender_id=sender_id,
-            recipient=rec,
+            recipient=canonical_rec,
             topic=top,
             body=txt,
             ref_id=(ref_id or '').strip(),
@@ -383,6 +390,8 @@ class GovernanceStoreMixin:
             raise PermissionError('authenticated_principal_required')
         if status not in ('acked', 'replied', 'closed'):
             raise ValueError('invalid_handoff_status')
+        clean_reply = reply_text.strip()
+        reject_secret_text(('reply_text', clean_reply))
         row = self._get('agent_handoffs', handoff_id)
         kind = self._lookup_principal_kind(actor_id)
         if (
@@ -395,8 +404,23 @@ class GovernanceStoreMixin:
             'UPDATE agent_handoffs SET status = %s, reply_text = %s, replied_by = %s, '
             "updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond') "
             'WHERE id = %s RETURNING *',
-            (status, reply_text.strip(), actor_id, handoff_id),
+            (status, clean_reply, actor_id, handoff_id),
         )
+
+    @atomic
+    def handoff_count(
+        self,
+        *,
+        recipient: str | None = None,
+        actor_id: str | None = None,
+    ) -> dict:
+        """Return metadata-only handoff status counts for an authorized recipient."""
+        if not actor_id or not actor_id.strip():
+            raise PermissionError('authenticated_principal_required')
+        self._lookup_principal_kind(actor_id)
+        raw_target = actor_id if recipient is None else recipient
+        canonical = validate_active_recipient(self._cur, raw_target)
+        return fetch_handoff_counts(self._cur, canonical)
 
     @staticmethod
     def _parse_cursor_ts(raw: str) -> datetime:
