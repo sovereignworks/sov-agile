@@ -67,10 +67,7 @@ class _SSEClient:
         return None
 
     def close(self) -> None:
-        try:
-            self.conn.close()
-        except OSError:
-            pass
+        self.conn.close()
 
 
 class _FakeHandler:
