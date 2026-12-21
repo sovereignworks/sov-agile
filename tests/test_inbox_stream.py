@@ -448,7 +448,7 @@ class TestInboxStreamPG17(unittest.TestCase):
             conn.commit()
         s1 = _SSEClient(
             self.port,
-            f"/v1/inbox/stream?recipient={self.bob}&since_change_xid=0",
+            f"/v1/inbox/stream?recipient={self.bob}&since_change_xid=0&include_broadcasts=false",
             {"Authorization": f"Bearer {self.bob_tok}"},
         )
         ev1 = s1.read_event(timeout=1.0)
@@ -458,7 +458,7 @@ class TestInboxStreamPG17(unittest.TestCase):
         self.assertEqual(ev1["id"], f"{shared_xid}:{id_a}")
         s2 = _SSEClient(
             self.port,
-            f"/v1/inbox/stream?recipient={self.bob}&since_change_xid=0",
+            f"/v1/inbox/stream?recipient={self.bob}&since_change_xid=0&include_broadcasts=false",
             {"Authorization": f"Bearer {self.bob_tok}", "Last-Event-ID": ev1["id"]},
         )
         self.addCleanup(s2.close)
@@ -468,7 +468,7 @@ class TestInboxStreamPG17(unittest.TestCase):
         self.assertEqual(s2.read_event(timeout=1.0)["event"], "ready")
         # list_handoffs composite cursor matches and rejects orphan after_id
         st, res = self._rpc(self.bob_tok, "list_handoffs", {
-            "since_change_xid": shared_xid, "after_id": id_a,
+            "since_change_xid": shared_xid, "after_id": id_a, "recipient": self.bob,
         })
         self.assertEqual(st, 200)
         self.assertEqual([r["id"] for r in res["result"]], [id_b])
@@ -486,13 +486,13 @@ class TestInboxStreamPG17(unittest.TestCase):
                 )
             conn.commit()
         _, feed = self._rpc(self.bob_tok, "list_handoff_changes", {
-            "after_xid": shared_xid, "after_id": id_b, "limit": 200,
+            "after_xid": shared_xid, "after_id": id_b, "include_broadcasts": False, "limit": 200,
         })
         expected_ids = [r["id"] for r in feed["result"]["items"]]
         self.assertEqual(len(expected_ids), total)
         sp = _SSEClient(
             self.port,
-            f"/v1/inbox/stream?recipient={self.bob}&since_change_xid={shared_xid}:{id_b}",
+            f"/v1/inbox/stream?recipient={self.bob}&since_change_xid={shared_xid}:{id_b}&include_broadcasts=false",
             {"Authorization": f"Bearer {self.bob_tok}"},
         )
         self.addCleanup(sp.close)
