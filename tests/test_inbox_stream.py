@@ -3,6 +3,7 @@ import http.client
 import json
 import os
 import select
+import socket
 import threading
 import time
 import unittest
@@ -13,7 +14,7 @@ from psycopg.rows import dict_row
 
 from sov_agile import db, migrator
 from sov_agile.cli import DEFAULT_MIGRATIONS
-from sov_agile.inbox_stream import NOTIFY_CHANNEL, handle_inbox_stream
+from sov_agile.inbox_stream import NOTIFY_CHANNEL, PAGE_LIMIT, handle_inbox_stream
 from sov_agile.server import SCOPE_OPS, _jsonable, create_server
 from sov_agile.store import AgileStore
 
@@ -22,29 +23,51 @@ RUNTIME_DSN = os.environ.get("SOV_AGILE_RUNTIME_DSN")
 
 
 class _SSEClient:
-    """Minimal line-buffered SSE reader over http.client."""
+    """Minimal non-buffered SSE reader over raw TCP socket for deterministic timeouts."""
 
     def __init__(self, port: int, path: str, headers: dict[str, str], timeout: float = 5.0):
-        self.conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
-        self.conn.request("GET", path, headers=headers)
-        self.resp = self.conn.getresponse()
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        req_lines = [f"GET {path} HTTP/1.1", f"Host: 127.0.0.1:{port}"]
+        for key, value in headers.items():
+            req_lines.append(f"{key}: {value}")
+        req_lines.extend(["", ""])
+        self.sock.sendall("\r\n".join(req_lines).encode("ascii"))
+        self._buf = b""
+        while b"\r\n\r\n" not in self._buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("unexpected_eof_before_headers")
+            self._buf += chunk
+        head, self._buf = self._buf.split(b"\r\n\r\n", 1)
+        status_line = head.decode("ascii").split("\r\n", 1)[0]
+        if " 200 " not in status_line:
+            self.sock.close()
+            raise RuntimeError(f"unexpected_sse_status: {status_line}")
+
+    def _readline(self, deadline: float) -> str | None:
+        while b"\n" not in self._buf:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None
+            ready, _, _ = select.select([self.sock], [], [], rem)
+            if not ready:
+                return None
+            chunk = self.sock.recv(16384)
+            if not chunk:
+                return None
+            self._buf += chunk
+        raw, self._buf = self._buf.split(b"\n", 1)
+        return raw.decode("utf-8").rstrip("\r")
 
     def read_event(self, timeout: float = 3.0) -> dict | None:
         deadline = time.monotonic() + timeout
         event_id = None
         event_name = "message"
         data_lines: list[str] = []
-        raw_sock = getattr(self.conn, "sock", None)
-        while time.monotonic() < deadline:
-            if raw_sock is not None:
-                rem = max(0.05, deadline - time.monotonic())
-                ready, _, _ = select.select([raw_sock], [], [], rem)
-                if not ready:
-                    return None
-            raw = self.resp.readline()
-            if not raw:
+        while True:
+            line = self._readline(deadline)
+            if line is None:
                 return None
-            line = raw.decode("utf-8").rstrip("\r\n")
             if line.startswith(":"):
                 continue
             if line == "":
@@ -64,10 +87,9 @@ class _SSEClient:
                 event_name = value
             elif field == "data":
                 data_lines.append(value)
-        return None
 
     def close(self) -> None:
-        self.conn.close()
+        self.sock.close()
 
 
 class _FakeHandler:
@@ -296,6 +318,10 @@ class TestInboxStreamPG17(unittest.TestCase):
             f"/v1/inbox/stream?recipient={self.bob}&recipient={self.carol}",
             f"/v1/inbox/stream?recipient={self.bob}&include_broadcasts=maybe",
             "/v1/inbox/stream?recipient=bad!",
+            f"/v1/inbox/stream?recipient={self.bob}&since_change_xid=123:",
+            f"/v1/inbox/stream?recipient={self.bob}&since_change_xid=123:a:b",
+            f"/v1/inbox/stream?recipient={self.bob}&since_change_xid=123:bad!",
+            f"/v1/inbox/stream?recipient={self.bob}&since_change_xid=:abc",
         ]
         for path in bad_paths:
             st, _ = self._get(path, headers={"Authorization": f"Bearer {self.bob_tok}"})
@@ -352,7 +378,7 @@ class TestInboxStreamPG17(unittest.TestCase):
         self.assertIsNotNone(ev_bob)
         self.assertLess(latency, 1.0)
         self.assertEqual(ev_bob["event"], "handoff")
-        self.assertEqual(ev_bob["id"], h1["change_xid"])
+        self.assertEqual(ev_bob["id"], f"{h1['change_xid']}:{h1['id']}")
         self.assertEqual(ev_bob["data"]["id"], h1["id"])
 
         # Human subscribed to Bob also sees it
@@ -372,7 +398,7 @@ class TestInboxStreamPG17(unittest.TestCase):
         self.assertEqual(ev_alice["event"], "handoff")
         self.assertEqual(ev_alice["data"]["id"], h1["id"])
         self.assertEqual(ev_alice["data"]["status"], "replied")
-        self.assertEqual(ev_alice["id"], h1_rep["change_xid"])
+        self.assertEqual(ev_alice["id"], f"{h1_rep['change_xid']}:{h1['id']}")
 
         # Carol receives ONLY Carol's message, never Alice->Bob
         st, rc = self._rpc(self.alice_tok, "post_handoff", {
@@ -392,7 +418,10 @@ class TestInboxStreamPG17(unittest.TestCase):
         resume = _SSEClient(
             self.port,
             f"/v1/inbox/stream?recipient={self.bob}&since_change_xid=0",
-            {"Authorization": f"Bearer {self.bob_tok}", "Last-Event-ID": h1_rep["change_xid"]},
+            {
+                "Authorization": f"Bearer {self.bob_tok}",
+                "Last-Event-ID": f"{h1_rep['change_xid']}:{h1['id']}",
+            },
         )
         self.addCleanup(resume.close)
         ev_resume = resume.read_event(timeout=1.0)
@@ -402,7 +431,108 @@ class TestInboxStreamPG17(unittest.TestCase):
         ev_ready = resume.read_event(timeout=1.0)
         self.assertIsNotNone(ev_ready)
         self.assertEqual(ev_ready["event"], "ready")
-        self.assertEqual(ev_ready["id"], h2["change_xid"])
+        self.assertEqual(ev_ready["id"], f"{h2['change_xid']}:{h2['id']}")
+
+    def test_sse_mid_tx_disconnect_same_xid_page_and_out_of_order_commit(self):
+        # 1. Mid-transaction disconnect: 2 rows share one change_xid
+        id_a, id_b = f"tx-{self.sfx}-a", f"tx-{self.sfx}-b"
+        with db.connect(DSN) as conn:
+            conn.execute(
+                "INSERT INTO agent_handoffs (id, sender_id, recipient, topic, body) "
+                "VALUES (%s, %s, %s, 'A', 'Body A'), (%s, %s, %s, 'B', 'Body B')",
+                (id_a, self.alice, self.bob, id_b, self.alice, self.bob),
+            )
+            shared_xid = str(conn.execute(
+                "SELECT change_xid::text AS x FROM agent_handoffs WHERE id = %s", (id_a,)
+            ).fetchone()["x"])
+            conn.commit()
+        s1 = _SSEClient(
+            self.port,
+            f"/v1/inbox/stream?recipient={self.bob}&since_change_xid=0",
+            {"Authorization": f"Bearer {self.bob_tok}"},
+        )
+        ev1 = s1.read_event(timeout=1.0)
+        s1.close()
+        self.assertIsNotNone(ev1)
+        self.assertEqual(ev1["data"]["id"], id_a)
+        self.assertEqual(ev1["id"], f"{shared_xid}:{id_a}")
+        s2 = _SSEClient(
+            self.port,
+            f"/v1/inbox/stream?recipient={self.bob}&since_change_xid=0",
+            {"Authorization": f"Bearer {self.bob_tok}", "Last-Event-ID": ev1["id"]},
+        )
+        self.addCleanup(s2.close)
+        ev2 = s2.read_event(timeout=1.0)
+        self.assertIsNotNone(ev2)
+        self.assertEqual(ev2["data"]["id"], id_b)
+        self.assertEqual(s2.read_event(timeout=1.0)["event"], "ready")
+        # list_handoffs composite cursor matches and rejects orphan after_id
+        st, res = self._rpc(self.bob_tok, "list_handoffs", {
+            "since_change_xid": shared_xid, "after_id": id_a,
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual([r["id"] for r in res["result"]], [id_b])
+        st, _ = self._rpc(self.bob_tok, "list_handoffs", {"after_id": id_a})
+        self.assertEqual(st, 400)
+
+        # 2. Same-XID page boundary (PAGE_LIMIT + 3 rows in one TX) vs list_handoff_changes
+        total = PAGE_LIMIT + 3
+        with db.connect(DSN) as conn:
+            for i in range(total):
+                conn.execute(
+                    "INSERT INTO agent_handoffs (id, sender_id, recipient, topic, body) "
+                    "VALUES (%s, %s, %s, 'P', 'Body')",
+                    (f"pg-{self.sfx}-{i:03d}", self.alice, self.bob),
+                )
+            conn.commit()
+        _, feed = self._rpc(self.bob_tok, "list_handoff_changes", {
+            "after_xid": shared_xid, "after_id": id_b, "limit": 200,
+        })
+        expected_ids = [r["id"] for r in feed["result"]["items"]]
+        self.assertEqual(len(expected_ids), total)
+        sp = _SSEClient(
+            self.port,
+            f"/v1/inbox/stream?recipient={self.bob}&since_change_xid={shared_xid}:{id_b}",
+            {"Authorization": f"Bearer {self.bob_tok}"},
+        )
+        self.addCleanup(sp.close)
+        got_ids = []
+        while True:
+            ev = sp.read_event(timeout=2.0)
+            self.assertIsNotNone(ev)
+            if ev["event"] == "ready":
+                break
+            got_ids.append(ev["data"]["id"])
+        self.assertEqual(got_ids, expected_ids)
+
+        # 3. Out-of-order commit: older TX uncommitted when newer TX commits
+        live = _SSEClient(
+            self.port,
+            f"/v1/inbox/stream?recipient={self.bob}&include_broadcasts=false",
+            {"Authorization": f"Bearer {self.bob_tok}"},
+        )
+        self.addCleanup(live.close)
+        self.assertEqual(live.read_event(timeout=2.0)["event"], "ready")
+        id_old, id_new = f"ooo-{self.sfx}-old", f"ooo-{self.sfx}-new"
+        tx_old = db.connect(DSN)
+        self.addCleanup(tx_old.close)
+        tx_old.execute(
+            "INSERT INTO agent_handoffs (id, sender_id, recipient, topic, body) "
+            "VALUES (%s, %s, %s, 'Old', 'First')", (id_old, self.alice, self.bob),
+        )
+        with db.connect(DSN) as tx_new:
+            tx_new.execute(
+                "INSERT INTO agent_handoffs (id, sender_id, recipient, topic, body) "
+                "VALUES (%s, %s, %s, 'New', 'Second')", (id_new, self.alice, self.bob),
+            )
+            tx_new.commit()
+        self.assertIsNone(live.read_event(timeout=0.35))
+        tx_old.commit()
+        first = live.read_event(timeout=2.0)
+        second = live.read_event(timeout=2.0)
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        self.assertEqual([first["data"]["id"], second["data"]["id"]], [id_old, id_new])
 
     @unittest.skipUnless(RUNTIME_DSN, "SOV_AGILE_RUNTIME_DSN is not set")
     def test_sse_works_under_least_privilege_runtime_role(self):

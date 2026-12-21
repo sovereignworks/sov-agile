@@ -18,6 +18,7 @@ MAX_STREAM_SECONDS = 300.0
 PENDING_CATCHUP_SECONDS = 0.25
 PAGE_LIMIT = 100
 _RECIPIENT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$')
+_CURSOR_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
 
 
 def _parse_bool_param(query: dict[str, list[str]], name: str, default: bool) -> bool:
@@ -46,6 +47,25 @@ def _parse_single_param(query: dict[str, list[str]], name: str) -> str | None:
     return raw
 
 
+def _parse_stream_cursor(raw: str, parse_xid) -> tuple[str, str | None]:
+    """Parse '<xid>' or composite '<xid>:<id>' cursor strictly."""
+    if not isinstance(raw, str):
+        raise ValueError('invalid_cursor')  # noqa: TRY004
+    text = raw.strip()
+    if not text:
+        raise ValueError('invalid_cursor')
+    if ':' not in text:
+        return parse_xid(text), None
+    xid_part, sep, id_part = text.partition(':')
+    if not sep or ':' in id_part or not _CURSOR_ID_RE.fullmatch(id_part):
+        raise ValueError('invalid_cursor')
+    return parse_xid(xid_part), id_part
+
+
+def _format_cursor(xid: str, row_id: str | None) -> str:
+    return f'{xid}:{row_id}' if row_id is not None else xid
+
+
 def _parse_stream_params(raw_path: str, headers, principal_id: str, scope: str, parse_xid):
     parsed = urlsplit(raw_path)
     query = parse_qs(parsed.query, keep_blank_values=True)
@@ -66,11 +86,12 @@ def _parse_stream_params(raw_path: str, headers, principal_id: str, scope: str, 
     last_event = last_event_headers[0].strip() if last_event_headers else ''
     query_cursor = _parse_single_param(query, 'since_change_xid')
     raw_cursor = last_event if last_event else query_cursor
-    since_xid = parse_xid(raw_cursor) if raw_cursor is not None else None
+    since_xid, after_id = _parse_stream_cursor(raw_cursor, parse_xid) if raw_cursor is not None else (None, None)
 
     return {
         'recipient': recipient,
         'since_xid': since_xid,
+        'after_id': after_id,
         'include_broadcasts': _parse_bool_param(query, 'include_broadcasts', True),
         'include_sent': _parse_bool_param(query, 'include_sent', False),
         'exclude_self_actions': _parse_bool_param(query, 'exclude_self_actions', False),
@@ -196,7 +217,8 @@ def _drain_changes(
         for row in rows:
             cursor_xid = row['change_xid']
             cursor_id = row['id']
-            handler.wfile.write(_format_sse('handoff', row, jsonable, event_id=cursor_xid))
+            handler.wfile.write(_format_sse(
+                'handoff', row, jsonable, event_id=_format_cursor(cursor_xid, cursor_id)))
         if rows:
             handler.wfile.flush()
         if not has_more:
@@ -276,7 +298,7 @@ def handle_inbox_stream(
             replay = False
         else:
             cursor_xid = params['since_xid']
-            cursor_id = None
+            cursor_id = params['after_id']
             replay = True
 
         handler.send_response(200)
@@ -291,11 +313,17 @@ def handle_inbox_stream(
         if replay:
             cursor_xid, cursor_id = _drain_changes(
                 listen_conn, handler, params, principal_id, cursor_xid, cursor_id, jsonable)
+        ready_cursor = _format_cursor(cursor_xid, cursor_id)
         handler.wfile.write(_format_sse(
             'ready',
-            {'recipient': params['recipient'], 'since_change_xid': cursor_xid},
+            {
+                'recipient': params['recipient'],
+                'since_change_xid': cursor_xid,
+                'after_id': cursor_id,
+                'cursor': ready_cursor,
+            },
             jsonable,
-            event_id=cursor_xid,
+            event_id=ready_cursor,
         ))
         handler.wfile.flush()
 

@@ -315,6 +315,7 @@ class GovernanceStoreMixin:
         status: str | None = None,
         ref_id: str | None = None,
         since_change_xid: str | None = None,
+        after_id: str | None = None,
         limit: int = 50,
         actor_id: str | None = None,
     ) -> list:
@@ -324,6 +325,13 @@ class GovernanceStoreMixin:
             raise ValueError('invalid_handoff_status')
         if not actor_id or not actor_id.strip():
             raise PermissionError('authenticated_principal_required')
+        if after_id is not None and since_change_xid is None:
+            raise ValueError('after_id_requires_since_change_xid')
+        clean_after_id: str | None = None
+        if after_id is not None:
+            if not isinstance(after_id, str) or not after_id.strip():
+                raise ValueError('invalid_after_id')
+            clean_after_id = after_id.strip()
         clean_xid = self._parse_cursor_xid(since_change_xid) if since_change_xid is not None else None
         clauses = ['TRUE']
         params: list = []
@@ -342,8 +350,12 @@ class GovernanceStoreMixin:
             params.append(ref_id.strip())
         if clean_xid is not None:
             clauses.append('change_xid < pg_snapshot_xmin(pg_current_snapshot())')
-            clauses.append('change_xid > %s::text::xid8')
-            params.append(clean_xid)
+            if clean_after_id is not None:
+                clauses.append('(change_xid, id) > (%s::text::xid8, %s)')
+                params.extend((clean_xid, clean_after_id))
+            else:
+                clauses.append('change_xid > %s::text::xid8')
+                params.append(clean_xid)
             order = 'change_xid ASC, id ASC'
         else:
             order = 'created_at DESC, id DESC'
