@@ -314,6 +314,8 @@ class GovernanceStoreMixin:
         recipient: str | None = None,
         status: str | None = None,
         ref_id: str | None = None,
+        since_change_xid: str | None = None,
+        after_id: str | None = None,
         limit: int = 50,
         actor_id: str | None = None,
     ) -> list:
@@ -323,6 +325,14 @@ class GovernanceStoreMixin:
             raise ValueError('invalid_handoff_status')
         if not actor_id or not actor_id.strip():
             raise PermissionError('authenticated_principal_required')
+        if after_id is not None and since_change_xid is None:
+            raise ValueError('after_id_requires_since_change_xid')
+        clean_after_id: str | None = None
+        if after_id is not None:
+            if not isinstance(after_id, str) or not after_id.strip():
+                raise ValueError('invalid_after_id')
+            clean_after_id = after_id.strip()
+        clean_xid = self._parse_cursor_xid(since_change_xid) if since_change_xid is not None else None
         clauses = ['TRUE']
         params: list = []
         kind = self._lookup_principal_kind(actor_id)
@@ -338,12 +348,27 @@ class GovernanceStoreMixin:
         if ref_id is not None:
             clauses.append('ref_id = %s')
             params.append(ref_id.strip())
+        if clean_xid is not None:
+            clauses.append('change_xid < pg_snapshot_xmin(pg_current_snapshot())')
+            if clean_after_id is not None:
+                clauses.append('(change_xid, id) > (%s::text::xid8, %s)')
+                params.extend((clean_xid, clean_after_id))
+            else:
+                clauses.append('change_xid > %s::text::xid8')
+                params.append(clean_xid)
+            order = 'change_xid ASC, id ASC'
+        else:
+            order = 'created_at DESC, id DESC'
         params.append(limit)
-        return self._all(
+        rows = self._all(
             f"SELECT * FROM agent_handoffs WHERE {' AND '.join(clauses)} "
-            'ORDER BY created_at DESC, id DESC LIMIT %s',
+            f'ORDER BY {order} LIMIT %s',
             tuple(params),
         )
+        for row in rows:
+            if 'change_xid' in row and row['change_xid'] is not None:
+                row['change_xid'] = str(row['change_xid'])
+        return rows
 
     @atomic
     def reply_handoff(

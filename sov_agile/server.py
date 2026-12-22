@@ -2,6 +2,7 @@
 import json
 import math
 import re
+import threading
 from datetime import date, datetime
 from decimal import Decimal
 from hmac import compare_digest
@@ -11,11 +12,13 @@ from ipaddress import ip_address
 from socket import SOCK_STREAM, getaddrinfo
 from types import UnionType
 from typing import get_args
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from psycopg import IntegrityError
 
 from . import __version__
+from .inbox_stream import handle_inbox_stream
 from .mcp_http import handle_mcp_http, jsonrpc_error, v1_tools_for_scope
 from .store import PRIVACY_RANK, AgileStore
 
@@ -428,6 +431,13 @@ def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
                 return
             if self.path == '/v1/tools':
                 self._send(200, {'schema_version': 1, 'tools': v1_tools_for_scope(self.scope, authenticated=self.principal_id is not None)})
+            elif urlsplit(self.path).path == '/v1/inbox/stream':
+                handle_inbox_stream(
+                    self, store,
+                    principal_id=self.principal_id, scope=self.scope,
+                    scope_ops=SCOPE_OPS, jsonable=_jsonable,
+                    stop_event=self.server.stop_event,
+                )
             elif self.path == '/mcp':
                 self._send_empty(405, allow='POST')
             else:
@@ -500,6 +510,14 @@ def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
     class Server(ThreadingHTTPServer):
         address_family = family
         daemon_threads = True
+
+        def __init__(self, *args, **kwargs):
+            self.stop_event = threading.Event()
+            super().__init__(*args, **kwargs)
+
+        def shutdown(self):
+            self.stop_event.set()
+            super().shutdown()
 
         def handle_error(self, request, client_address):
             pass
