@@ -26,6 +26,7 @@ SKILL_CATALOG = {
 }
 
 SCOPE_SKILLS = {
+    'inbox_count_only': frozenset(),
     'inbox_only': frozenset(),
     'architect_planner': frozenset(),
     'reader': frozenset(('review', 'council', 'oracle', 'security_scan')),
@@ -76,13 +77,14 @@ def scoped_tool_catalog(scope: str, *, authenticated: bool = True) -> list:
         allowed.discard('po_recall')
         allowed.discard('list_handoffs')
         allowed.discard('list_handoff_changes')
+        allowed.discard('handoff_count')
     return [tool for tool in server.tool_catalog() if tool['name'] in allowed]
 
 
 def v1_tools_for_scope(scope: str, *, authenticated: bool = True) -> list:
     from . import server
 
-    if not authenticated or scope in ('architect_planner', 'inbox_only', 'reader'):
+    if not authenticated or scope in ('architect_planner', 'inbox_only', 'inbox_count_only', 'reader'):
         return scoped_tool_catalog(scope, authenticated=authenticated)
     if scope in ('admin', 'human'):
         return server.tool_catalog()
@@ -90,7 +92,7 @@ def v1_tools_for_scope(scope: str, *, authenticated: bool = True) -> list:
 
 
 def handle_mcp_http(
-    store, payload, *, principal_id, scope: str, allowed_programs=None,
+    store, payload, *, principal_id, scope: str, allowed_programs=None, count_recipients=None,
 ) -> tuple[int, dict | None]:
     """Handle one decoded JSON-RPC 2.0 MCP message over HTTP.
 
@@ -185,15 +187,18 @@ def handle_mcp_http(
         try:
             if principal_id is None:
                 server._enforce_scope(op, 'reader')
-                if op in ('po_recall', 'list_handoffs', 'list_handoff_changes'):
+                if op in ('po_recall', 'list_handoffs', 'list_handoff_changes', 'handoff_count'):
                     raise PermissionError('authenticated_principal_required')
                 result = server.dispatch_op(store, op, args)
             else:
                 result = server.dispatch_authenticated(
                     store, op, args, principal_id=principal_id, scope=scope,
-                    allowed_programs=allowed_programs)
+                    allowed_programs=allowed_programs, count_recipients=count_recipients)
         except PermissionError:
             return 403, jsonrpc_error(identifier, -32003, 'forbidden')
+        except server.InboxPolicyError as exc:
+            return 200, {'jsonrpc': '2.0', 'id': identifier,
+                         'result': _tool_result(exc.detail, is_error=True)}
         except (ValueError, KeyError):
             return 200, {'jsonrpc': '2.0', 'id': identifier,
                          'result': _tool_result('invalid_request', is_error=True)}

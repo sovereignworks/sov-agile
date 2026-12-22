@@ -18,6 +18,11 @@ from uuid import UUID
 from psycopg import IntegrityError
 
 from . import __version__
+from .inbox_policy import (
+    InboxPolicyError,
+    normalize_recipient,
+    validate_count_recipients,
+)
 from .inbox_stream import handle_inbox_stream
 from .mcp_http import handle_mcp_http, jsonrpc_error, v1_tools_for_scope
 from .store import PRIVACY_RANK, AgileStore
@@ -36,7 +41,7 @@ OPERATIONS = (
     'artifact_content_sha256', 'request_review', 'claim_review', 'record_review_verdict',
     'record_review_merge', 'record_observation', 'propose_feedback_story',
     'po_remember', 'po_recall',
-    'post_handoff', 'list_handoffs', 'list_handoff_changes', 'reply_handoff',
+    'post_handoff', 'list_handoffs', 'list_handoff_changes', 'reply_handoff', 'handoff_count',
     'create_planning_item', 'get_planning_item', 'list_planning_items', 'update_planning_item',
 )
 INBOX_OPS = frozenset((
@@ -49,9 +54,10 @@ _PROGRAM_CODE_RE = re.compile(r'^[A-Z0-9][A-Z0-9_-]{1,31}$')
 READ_OPS = frozenset((
     'list_programs', 'list_visions', 'list_mvps', 'list_sprints', 'list_sprint_stories',
     'story_history', 'query_backlog', 'lint_story', 'artifact_content_sha256', 'po_recall',
-    'list_handoffs', 'list_handoff_changes',
+    'list_handoffs', 'list_handoff_changes', 'handoff_count',
 ))
 SCOPE_OPS = {
+    'inbox_count_only': frozenset(('handoff_count',)),
     'inbox_only': INBOX_OPS,
     'architect_planner': INBOX_OPS | PLANNING_OPS,
     'reader': READ_OPS,
@@ -70,10 +76,10 @@ SCOPE_OPS = {
     'admin': frozenset(OPERATIONS) - {'sign_approval'},
 }
 ALLOWED_SCOPES_BY_KIND = {
-    'human': frozenset(('human', 'admin', 'po', 'factory', 'reader', 'inbox_only', 'architect_planner')),
-    'service': frozenset(('admin', 'factory', 'reader', 'inbox_only')),
-    'po': frozenset(('po', 'reader', 'inbox_only', 'architect_planner')),
-    'agent': frozenset(('factory', 'reader', 'inbox_only', 'architect_planner')),
+    'human': frozenset(('human', 'admin', 'po', 'factory', 'reader', 'inbox_only', 'inbox_count_only', 'architect_planner')),
+    'service': frozenset(('admin', 'factory', 'reader', 'inbox_only', 'inbox_count_only')),
+    'po': frozenset(('po', 'reader', 'inbox_only', 'inbox_count_only', 'architect_planner')),
+    'agent': frozenset(('factory', 'reader', 'inbox_only', 'inbox_count_only', 'architect_planner')),
 }
 IDENTITY_FIELDS = (
     'authored_by', 'actor_id', 'recorded_by', 'delivered_by',
@@ -204,9 +210,13 @@ def validate_tokens(tokens):
         if not isinstance(secret, str) or not secret.strip():
             raise ValueError('invalid_tokens')
         allowed_programs: frozenset[str] | None = None
+        count_recipients: frozenset[str] | None = None
         if isinstance(entry, str):
             principal, scope = entry, None
-        elif isinstance(entry, dict) and {'principal', 'scope'} <= set(entry) <= {'principal', 'scope', 'allowed_programs'}:
+        elif (
+            isinstance(entry, dict)
+            and {'principal', 'scope'} <= set(entry) <= {'principal', 'scope', 'allowed_programs', 'count_recipients'}
+        ):
             principal, scope = entry['principal'], entry['scope']
             if not isinstance(scope, str) or scope not in SCOPE_OPS:
                 raise ValueError('invalid_tokens')
@@ -214,11 +224,20 @@ def validate_tokens(tokens):
                 entry.get('allowed_programs'),
                 required=(scope == 'architect_planner'),
             )
+            count_recipients = validate_count_recipients(
+                entry.get('count_recipients'),
+                required=(scope == 'inbox_count_only'),
+            )
         else:
             raise ValueError('invalid_tokens')
         if not isinstance(principal, str) or not principal.strip():
             raise ValueError('invalid_tokens')
-        credentials.append((secret.encode('utf-8'), (principal, scope, allowed_programs)))
+        ident = (
+            (principal, scope, allowed_programs, count_recipients)
+            if count_recipients is not None
+            else (principal, scope, allowed_programs)
+        )
+        credentials.append((secret.encode('utf-8'), ident))
     return tuple(credentials)
 
 
@@ -276,7 +295,9 @@ def _enforce_program_allowlist(op, bound, *, scope, allowed_programs):
         raise PermissionError('program_not_allowed')
 
 
-def dispatch_authenticated(store, op, args, *, principal_id, scope, allowed_programs=None):
+def dispatch_authenticated(
+    store, op, args, *, principal_id, scope, allowed_programs=None, count_recipients=None,
+):
     if op == 'sign_approval' and scope != 'human':
         raise PermissionError('human_scope_required')
     _enforce_scope(op, scope)
@@ -285,6 +306,15 @@ def dispatch_authenticated(store, op, args, *, principal_id, scope, allowed_prog
     bound = dict(args)
     _bind_identity(op, bound, principal_id, scope)
     _enforce_program_allowlist(op, bound, scope=scope, allowed_programs=allowed_programs)
+    if op == 'handoff_count':
+        raw_rec = bound.get('recipient')
+        if raw_rec is None and scope == 'inbox_count_only':
+            raise PermissionError('count_recipient_required')
+        target = principal_id if raw_rec is None else normalize_recipient(raw_rec)
+        if scope != 'human' and target != principal_id:
+            if not count_recipients or target not in count_recipients:
+                raise PermissionError('count_recipient_forbidden')
+        bound['recipient'] = target
     if op == 'po_recall':
         ceiling = store._principal_privacy_ceiling(principal_id)
         requested = bound.get('max_privacy_tier')
@@ -378,7 +408,8 @@ def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
             self.wfile.write(data)
 
         def _authenticate(self):
-            self.principal_id, self.scope, self.allowed_programs = None, 'reader', None
+            self.principal_id, self.scope = None, 'reader'
+            self.allowed_programs, self.count_recipients = None, None
             if not credentials and allow_unauthenticated:
                 return True
             headers = self.headers.get_all('Authorization', [])
@@ -389,6 +420,7 @@ def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
                     raise PermissionError('invalid_token')
                 self.principal_id, self.scope = resolve_identity(store, identity)
                 self.allowed_programs = identity[2] if len(identity) > 2 else None
+                self.count_recipients = identity[3] if len(identity) > 3 else None
             except (PermissionError, ValueError, LookupError):
                 self._send(401, {'ok': False, 'error': 'unauthorized'})
                 return False
@@ -461,7 +493,8 @@ def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
                 return
             status, response = handle_mcp_http(
                 store, payload, principal_id=self.principal_id, scope=self.scope,
-                allowed_programs=self.allowed_programs)
+                allowed_programs=self.allowed_programs,
+                count_recipients=self.count_recipients)
             if response is None:
                 self._send_empty(status)
             else:
@@ -484,14 +517,15 @@ def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
                 op, args, correlation = _envelope(payload)
                 if self.principal_id is None:
                     _enforce_scope(op, 'reader')
-                    if op in ('po_recall', 'list_handoffs', 'list_handoff_changes'):
+                    if op in ('po_recall', 'list_handoffs', 'list_handoff_changes', 'handoff_count'):
                         raise PermissionError('authenticated_principal_required')
                     result = dispatch_op(store, op, args)
                 else:
                     result = dispatch_authenticated(
                         store, op, args,
                         principal_id=self.principal_id, scope=self.scope,
-                        allowed_programs=self.allowed_programs)
+                        allowed_programs=self.allowed_programs,
+                        count_recipients=self.count_recipients)
                 result['correlation_id'] = correlation
                 self._send(200, result)
             except (BrokenPipeError, ConnectionResetError):
@@ -500,6 +534,8 @@ def create_server(store: AgileStore, tokens: dict, host='127.0.0.1', port=0,
                 self._send(408, {'ok': False, 'error': 'request_timeout'})
             except PermissionError:
                 self._send(403, {'ok': False, 'error': 'forbidden', 'correlation_id': correlation})
+            except InboxPolicyError as exc:
+                self._send(400, {'ok': False, 'error': exc.code, 'detail': exc.detail, 'correlation_id': correlation})
             except (ValueError, KeyError):
                 self._send(400, {'ok': False, 'error': 'invalid_request', 'correlation_id': correlation})
             except LookupError:
