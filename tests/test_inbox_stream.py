@@ -554,3 +554,53 @@ class TestInboxStreamPG17(unittest.TestCase):
         self.assertIsNotNone(ev)
         self.assertEqual(ev["event"], "handoff")
         self.assertEqual(ev["data"]["id"], posted["result"]["id"])
+
+    def test_sse_reconnect_delivers_committed_row_above_xmin_after_rollback(self):
+        # Save Bob's ready cursor, then disconnect.
+        first = _SSEClient(
+            self.port,
+            f"/v1/inbox/stream?recipient={self.bob}&include_broadcasts=false",
+            {"Authorization": f"Bearer {self.bob_tok}"},
+        )
+        ready = first.read_event(timeout=2.0)
+        self.assertIsNotNone(ready)
+        self.assertEqual(ready["event"], "ready")
+        saved_cursor = ready["id"]
+        first.close()
+
+        # Open unrelated transaction that holds an XID (pinning snapshot xmin).
+        blocker = db.connect(DSN)
+        self.addCleanup(blocker.close)
+        blocker.execute("SELECT pg_current_xact_id()").fetchone()
+
+        # While Bob is offline and blocker remains open, Alice commits a handoff to Bob.
+        st, posted = self._rpc(self.alice_tok, "post_handoff", {
+            "recipient": self.bob, "topic": "Offline while xmin pinned", "body": "Must arrive",
+        })
+        self.assertEqual(st, 200)
+        handoff_id = posted["result"]["id"]
+        # Confirm list_handoffs sees the committed row immediately.
+        st, listed = self._rpc(self.bob_tok, "list_handoffs", {"recipient": self.bob})
+        self.assertEqual(st, 200)
+        self.assertIn(handoff_id, [row["id"] for row in listed["result"]])
+
+        # Reconnect with Last-Event-ID while blocker stays open and wait for ready.
+        resume = _SSEClient(
+            self.port,
+            f"/v1/inbox/stream?recipient={self.bob}&include_broadcasts=false",
+            {"Authorization": f"Bearer {self.bob_tok}", "Last-Event-ID": saved_cursor},
+        )
+        self.addCleanup(resume.close)
+        resume_ready = resume.read_event(timeout=2.0)
+        self.assertIsNotNone(resume_ready)
+        self.assertEqual(resume_ready["event"], "ready")
+
+        # Roll back the unrelated blocker transaction with NO additional notification.
+        blocker.rollback()
+        blocker.close()
+
+        ev = resume.read_event(timeout=2.0)
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev["event"], "handoff")
+        self.assertEqual(ev["data"]["id"], handoff_id)
+        self.assertIsNone(resume.read_event(timeout=0.45))

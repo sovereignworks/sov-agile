@@ -106,13 +106,86 @@ def _current_snapshot_xmin(conn) -> str:
     return str(row['xmin']) if row and row['xmin'] is not None else '0'
 
 
-def _current_snapshot_floor(conn) -> str:
-    """Return max visible change_xid below snapshot xmin as initial stream cursor."""
+def _scoped_filter_clauses(
+    *,
+    target_recipient: str,
+    actor_id: str,
+    include_broadcasts: bool,
+    include_sent: bool,
+    exclude_self_actions: bool,
+    since_xid: str | None = None,
+    after_id: str | None = None,
+) -> tuple[list[str], list]:
+    """Build shared recipient/visibility/cursor filter clauses for replay and catch-up queries."""
+    clauses: list[str] = []
+    params: list = []
+    vis = ['recipient = %s']
+    params.append(target_recipient)
+    if include_sent:
+        vis.append('sender_id = %s')
+        params.append(target_recipient)
+    if include_broadcasts:
+        vis.append("recipient = 'all'")
+    clauses.append(f"({' OR '.join(vis)})")
+    if exclude_self_actions:
+        clauses.append('COALESCE(replied_by, sender_id) <> %s')
+        params.append(actor_id)
+    if since_xid is not None:
+        if after_id is not None:
+            clauses.append('(change_xid, id) > (%s::text::xid8, %s)')
+            params.extend((since_xid, after_id))
+        else:
+            clauses.append('change_xid > %s::text::xid8')
+            params.append(since_xid)
+    return clauses, params
+
+
+def _initial_snapshot_and_pending(conn, params: dict, actor_id: str) -> tuple[str, int | None]:
+    """Atomically return (floor_xid < xmin, optional committed scoped target_xid >= xmin)."""
+    vis_clauses, vis_params = _scoped_filter_clauses(
+        target_recipient=params['recipient'],
+        actor_id=actor_id,
+        include_broadcasts=params['include_broadcasts'],
+        include_sent=params['include_sent'],
+        exclude_self_actions=params['exclude_self_actions'],
+    )
+    scoped_sql = ' AND '.join(vis_clauses)
     row = conn.execute(
-        'SELECT COALESCE(MAX(change_xid)::text, \'0\') AS max_xid '
-        'FROM agent_handoffs WHERE change_xid < pg_snapshot_xmin(pg_current_snapshot())'
+        "SELECT COALESCE(MAX(change_xid) FILTER (WHERE change_xid < pg_snapshot_xmin(pg_current_snapshot()))::text, '0') AS max_xid, "
+        f'MAX(change_xid) FILTER (WHERE change_xid >= pg_snapshot_xmin(pg_current_snapshot()) AND {scoped_sql})::text AS pending_xid '
+        'FROM agent_handoffs',
+        tuple(vis_params),
     ).fetchone()
-    return str(row['max_xid']) if row and row['max_xid'] is not None else '0'
+    floor_xid = str(row['max_xid']) if row and row['max_xid'] is not None else '0'
+    raw_pending = row['pending_xid'] if row else None
+    pending_xid = int(raw_pending) if raw_pending is not None else None
+    return floor_xid, pending_xid
+
+
+def _pending_target_above_xmin(
+    conn,
+    params: dict,
+    actor_id: str,
+    cursor_xid: str,
+    cursor_id: str | None,
+) -> int | None:
+    """Return max change_xid of already-committed scoped rows at/above snapshot xmin past cursor."""
+    scoped_clauses, scoped_params = _scoped_filter_clauses(
+        target_recipient=params['recipient'],
+        actor_id=actor_id,
+        include_broadcasts=params['include_broadcasts'],
+        include_sent=params['include_sent'],
+        exclude_self_actions=params['exclude_self_actions'],
+        since_xid=cursor_xid,
+        after_id=cursor_id,
+    )
+    clauses = ['change_xid >= pg_snapshot_xmin(pg_current_snapshot())', *scoped_clauses]
+    row = conn.execute(
+        f"SELECT MAX(change_xid)::text AS pending_xid FROM agent_handoffs WHERE {' AND '.join(clauses)}",
+        tuple(scoped_params),
+    ).fetchone()
+    raw_pending = row['pending_xid'] if row else None
+    return int(raw_pending) if raw_pending is not None else None
 
 
 def _fetch_batch(
@@ -128,25 +201,16 @@ def _fetch_batch(
     limit: int = PAGE_LIMIT,
 ) -> tuple[list[dict], bool]:
     """Fetch snapshot-safe handoff rows strictly past (since_xid, after_id)."""
-    clauses = ['change_xid < pg_snapshot_xmin(pg_current_snapshot())']
-    params: list = []
-    vis = ['recipient = %s']
-    params.append(target_recipient)
-    if include_sent:
-        vis.append('sender_id = %s')
-        params.append(target_recipient)
-    if include_broadcasts:
-        vis.append("recipient = 'all'")
-    clauses.append(f"({' OR '.join(vis)})")
-    if exclude_self_actions:
-        clauses.append('COALESCE(replied_by, sender_id) <> %s')
-        params.append(actor_id)
-    if after_id is not None:
-        clauses.append('(change_xid, id) > (%s::text::xid8, %s)')
-        params.extend((since_xid, after_id))
-    else:
-        clauses.append('change_xid > %s::text::xid8')
-        params.append(since_xid)
+    scoped_clauses, params = _scoped_filter_clauses(
+        target_recipient=target_recipient,
+        actor_id=actor_id,
+        include_broadcasts=include_broadcasts,
+        include_sent=include_sent,
+        exclude_self_actions=exclude_self_actions,
+        since_xid=since_xid,
+        after_id=after_id,
+    )
+    clauses = ['change_xid < pg_snapshot_xmin(pg_current_snapshot())', *scoped_clauses]
     params.append(limit + 1)
     rows = conn.execute(
         f"SELECT * FROM agent_handoffs WHERE {' AND '.join(clauses)} "
@@ -293,12 +357,14 @@ def handle_inbox_stream(
         # LISTEN before reading the initial snapshot to prevent missed events.
         listen_conn.execute(f'LISTEN {NOTIFY_CHANNEL}')
         if params['since_xid'] is None:
-            cursor_xid = _current_snapshot_floor(listen_conn)
+            cursor_xid, pending_target_xid = _initial_snapshot_and_pending(
+                listen_conn, params, principal_id)
             cursor_id: str | None = None
             replay = False
         else:
             cursor_xid = params['since_xid']
             cursor_id = params['after_id']
+            pending_target_xid = None
             replay = True
 
         handler.send_response(200)
@@ -311,8 +377,13 @@ def handle_inbox_stream(
         handler.close_connection = True
 
         if replay:
+            pending_target_xid = _pending_target_above_xmin(
+                listen_conn, params, principal_id, cursor_xid, cursor_id)
+            xmin_before_replay = int(_current_snapshot_xmin(listen_conn))
             cursor_xid, cursor_id = _drain_changes(
                 listen_conn, handler, params, principal_id, cursor_xid, cursor_id, jsonable)
+            if pending_target_xid is not None and xmin_before_replay > pending_target_xid:
+                pending_target_xid = None
         ready_cursor = _format_cursor(cursor_xid, cursor_id)
         handler.wfile.write(_format_sse(
             'ready',
@@ -329,7 +400,6 @@ def handle_inbox_stream(
 
         started = time.monotonic()
         last_send = started
-        pending_target_xid: int | None = None
         while not stop_event.is_set() and (time.monotonic() - started) < max_stream_seconds:
             wait_s = PENDING_CATCHUP_SECONDS if pending_target_xid is not None else keepalive_seconds
             _wait_for_signal(listen_conn, stop_event, wait_s)
@@ -339,12 +409,13 @@ def handle_inbox_stream(
             if hint is not None:
                 pending_target_xid = hint if pending_target_xid is None else max(pending_target_xid, hint)
             if relevant or pending_target_xid is not None:
+                xmin_before_drain = int(_current_snapshot_xmin(listen_conn))
                 prev = (cursor_xid, cursor_id)
                 cursor_xid, cursor_id = _drain_changes(
                     listen_conn, handler, params, principal_id, cursor_xid, cursor_id, jsonable)
                 if (cursor_xid, cursor_id) != prev:
                     last_send = time.monotonic()
-                if pending_target_xid is not None and int(_current_snapshot_xmin(listen_conn)) > pending_target_xid:
+                if pending_target_xid is not None and xmin_before_drain > pending_target_xid:
                     pending_target_xid = None
             if (time.monotonic() - last_send) >= keepalive_seconds:
                 handler.wfile.write(b': keepalive\n\n')
