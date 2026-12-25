@@ -263,12 +263,12 @@ def _bind_identity(op, args, principal_id, scope='reader'):
             args[name] = principal_id
 
 
-def _enforce_program_allowlist(op, bound, *, scope, allowed_programs):
+def _enforce_program_allowlist(store, op, bound, *, scope, allowed_programs):
     if scope == 'architect_planner' and not allowed_programs:
         raise PermissionError('planner_program_allowlist_required')
-    if allowed_programs is None or op in INBOX_OPS:
+    if allowed_programs is None or op in INBOX_OPS or op == 'list_programs':
         return
-    prog = bound.get('program_code')
+    prog = store._resolve_op_program(op, bound)
     if not isinstance(prog, str) or prog not in allowed_programs:
         raise PermissionError('program_not_allowed')
 
@@ -281,7 +281,7 @@ def dispatch_authenticated(store, op, args, *, principal_id, scope, allowed_prog
         raise ValueError('args_must_be_object')  # noqa: TRY004
     bound = dict(args)
     _bind_identity(op, bound, principal_id, scope)
-    _enforce_program_allowlist(op, bound, scope=scope, allowed_programs=allowed_programs)
+    _enforce_program_allowlist(store, op, bound, scope=scope, allowed_programs=allowed_programs)
     if op == 'po_recall':
         ceiling = store._principal_privacy_ceiling(principal_id)
         requested = bound.get('max_privacy_tier')
@@ -291,7 +291,10 @@ def dispatch_authenticated(store, op, args, *, principal_id, scope, allowed_prog
             raise ValueError('invalid_privacy_tier')
         elif PRIVACY_RANK[requested] > PRIVACY_RANK[ceiling]:
             raise PermissionError('privacy_tier_not_allowed')
-    return dispatch_op(store, op, bound)
+    result = dispatch_op(store, op, bound)
+    if op == 'list_programs' and allowed_programs is not None:
+        result['result'] = [row for row in result['result'] if row.get('code') in allowed_programs]
+    return result
 
 
 def _bind_address(host, port, allow_non_loopback, tokens):
