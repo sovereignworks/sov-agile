@@ -410,31 +410,51 @@ class AgileStore(PlanningStoreMixin, GovernanceStoreMixin):
 
     @atomic
     def _resolve_op_program(self, op: str, bound: dict) -> str | None:
-        if 'program_code' in bound:
-            prog = bound.get('program_code')
-            return prog if isinstance(prog, str) else None
-        if op == 'upsert_program':
-            code = bound.get('code')
-            return code if isinstance(code, str) else None
+        resolved: set[str] = set()
+
+        def add_prog(val: object) -> bool:
+            if not isinstance(val, str) or not val:
+                return False
+            resolved.add(val)
+            return True
+
+        if 'program_code' in bound and not add_prog(bound.get('program_code')):
+            return None
+        if op == 'upsert_program' and not add_prog(bound.get('code')):
+            return None
         if op == 'artifact_content_sha256':
             kind = bound.get('artifact_kind')
             if kind == 'delivery':
-                return self._program_by_join(
+                prog = self._program_by_join(
                     'SELECT s.program_code FROM deliveries d JOIN stories s ON s.id = d.story_id WHERE d.id = %s',
                     bound.get('artifact_id'),
                 )
-            if isinstance(kind, str) and kind in APPROVAL_TABLES:
-                return self._program_by_table_id(APPROVAL_TABLES[kind], bound.get('artifact_id'))
-            return None
-        for key, table in (('story_id', 'stories'), ('vision_id', 'visions'), ('sprint_id', 'sprints')):
-            if key in bound:
-                return self._program_by_table_id(table, bound.get(key))
+            elif isinstance(kind, str) and kind in APPROVAL_TABLES:
+                prog = self._program_by_table_id(APPROVAL_TABLES[kind], bound.get('artifact_id'))
+            else:
+                return None
+            if not add_prog(prog):
+                return None
+        for key, table in (
+            ('story_id', 'stories'), ('parent_story_id', 'stories'),
+            ('vision_id', 'visions'), ('sprint_id', 'sprints'), ('mvp_id', 'mvps'),
+        ):
+            if key in bound and bound.get(key) is not None and not add_prog(self._program_by_table_id(table, bound.get(key))):
+                return None
         join_queries = {
             'delivery_id': 'SELECT s.program_code FROM deliveries d JOIN stories s ON s.id = d.story_id WHERE d.id = %s',
             'observation_id': 'SELECT s.program_code FROM deployment_observations o JOIN deliveries d ON d.id = o.delivery_id JOIN stories s ON s.id = d.story_id WHERE o.id = %s',
             'review_id': 'SELECT s.program_code FROM review_requests r JOIN stories s ON s.id = r.story_id WHERE r.id = %s',
         }
         for key, query in join_queries.items():
-            if key in bound:
-                return self._program_by_join(query, bound.get(key))
-        return None
+            if key in bound and bound.get(key) is not None and not add_prog(self._program_by_join(query, bound.get(key))):
+                return None
+        for list_key in ('story_ids', 'ordered_story_ids'):
+            if list_key in bound and bound.get(list_key) is not None:
+                ids = bound.get(list_key)
+                if not isinstance(ids, list):
+                    return None
+                for item in ids:
+                    if not add_prog(self._program_by_table_id('stories', item)):
+                        return None
+        return next(iter(resolved)) if len(resolved) == 1 else None

@@ -74,22 +74,33 @@ class TestScopedPoAllowlistPg17(unittest.TestCase):
         self.assertEqual(self._call("lint_story", {"story_id": created["id"]})["result"]["story_id"], created["id"])
         self.assertTrue(self._call("artifact_content_sha256", {"artifact_kind": "story", "artifact_id": created["id"]})["result"])
 
-        # Cross-program writes & reads (both program_code and ID-addressed) are hard-blocked.
+        # Cross-program writes & reads (including conflicting program_code + ID or multi-ID lists) are hard-blocked.
+        other_before = self.store.story_history(self.other_story["id"])["story"]
         for op, args in (
             ("query_backlog", {}),
             ("query_backlog", {"program_code": self.other}),
             ("create_story", {"program_code": self.other, "vision_id": self.other_vision["id"], "title": "Bad", "body": "No"}),
+            ("create_story", {"program_code": self.canary, "vision_id": self.other_vision["id"], "title": "Conflict", "body": "No"}),
+            ("create_story", {"program_code": self.canary, "vision_id": self.canary_vision["id"], "parent_story_id": self.other_story["id"], "title": "ConflictParent", "body": "No"}),
             ("update_story", {"story_id": self.other_story["id"], "title": "Tamper"}),
+            ("update_story", {"program_code": self.canary, "story_id": self.other_story["id"], "title": "ConflictUpdate"}),
             ("story_history", {"story_id": self.other_story["id"]}),
             ("lint_story", {"story_id": self.other_story["id"]}),
             ("revise_vision", {"vision_id": self.other_vision["id"], "title": "Bad", "body": "No"}),
+            ("revise_vision", {"program_code": self.canary, "vision_id": self.other_vision["id"], "title": "ConflictVision", "body": "No"}),
             ("upsert_program", {"code": self.other, "title": "Bad"}),
             ("artifact_content_sha256", {"artifact_kind": "story", "artifact_id": self.other_story["id"]}),
             ("update_story", {"story_id": "nonexistent-story-id", "title": "Probe"}),
+            ("plan_sprint", {"program_code": self.canary, "goal": "Smuggle", "story_ids": [created["id"], self.other_story["id"]]}),
+            ("rank_stories", {"program_code": self.canary, "ordered_story_ids": [created["id"], self.other_story["id"]]}),
         ):
             with self.assertRaises(PermissionError, msg=f"expected program_not_allowed for {op}") as ctx:
                 self._call(op, args)
             self.assertEqual(str(ctx.exception), "program_not_allowed")
+        # Verify the outside story record is completely unchanged after every denied call.
+        other_after = self.store.story_history(self.other_story["id"])["story"]
+        self.assertEqual(other_after["title"], other_before["title"])
+        self.assertEqual(other_after["current_version"], other_before["current_version"])
 
         # Forbidden PO governance actions stay hard-blocked.
         sprint = self._call(
