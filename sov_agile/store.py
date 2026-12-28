@@ -28,6 +28,15 @@ __all__ = [
 ]
 
 
+def _compute_depends_on_open(rows: list[dict], statuses: dict[str, str]) -> list[dict]:
+    out: list[dict] = []
+    for row in rows:
+        deps = row.get('depends_on') if isinstance(row.get('depends_on'), list) else []
+        open_deps = [d for d in deps if statuses.get(str(d)) not in ('verified', 'done')]
+        out.append({**row, 'depends_on_open': open_deps})
+    return out
+
+
 class AgileStore(PlanningStoreMixin, GovernanceStoreMixin):
     def __init__(self, dsn_or_conn):
         self._source = dsn_or_conn
@@ -217,21 +226,79 @@ class AgileStore(PlanningStoreMixin, GovernanceStoreMixin):
         self._event(story, 'created', actor_id, correlation_id, {'status': 'backlog'})
         return story
 
+    def _lock_program_depends(self, program_code: str) -> None:
+        self._one(
+            'SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))',
+            (f'sov_agile:depends_on:{program_code}',),
+        )
+
+    def _load_program_depends_map(self, program_code: str) -> dict[str, list[str]]:
+        rows = self._all(
+            'SELECT id, depends_on FROM stories WHERE program_code = %s',
+            (program_code,),
+        )
+        return {
+            str(r['id']): list(r['depends_on'])
+            for r in rows
+            if isinstance(r.get('depends_on'), list)
+        }
+
+    def _assert_no_dependency_cycle(self, self_id: str, new_deps: list[str], program_code: str) -> None:
+        if not new_deps:
+            return
+        graph = self._load_program_depends_map(program_code)
+        stack = list(new_deps)
+        visited: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur == self_id:
+                raise ValueError('dependency_cycle_forbidden')
+            if cur in visited:
+                continue
+            visited.add(cur)
+            stack.extend(graph.get(cur) or ())
+
+    def _validate_depends_on(self, depends_on, program_code: str, *, self_id: str | None = None) -> list[str] | None:
+        if depends_on is None:
+            return None
+        if not isinstance(depends_on, (list, tuple)):
+            raise TypeError('invalid_depends_on')
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in depends_on:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError('invalid_depends_on_item')
+            dep_id = item.strip()
+            if self_id is not None and dep_id == self_id:
+                raise ValueError('self_dependency_forbidden')
+            if dep_id not in seen:
+                seen.add(dep_id)
+                cleaned.append(dep_id)
+        for dep_id in sorted(seen):
+            self._scope('stories', dep_id, program_code)
+        if self_id is not None:
+            self._assert_no_dependency_cycle(self_id, cleaned, program_code)
+        return cleaned
+
     @atomic
     def create_story(self, program_code: str, vision_id: str, title: str, body: str, *,
                      mvp_id: str | None = None, parent_story_id: str | None = None, tier: str = 'now',
-                     labels: list = (), accountable_po_id: str | None = None,
+                     labels: list = (), depends_on: list | None = None, accountable_po_id: str | None = None,
                      actor_id: str | None = None, correlation_id: str | None = None) -> dict:
+        if depends_on is not None:
+            self._lock_program_depends(program_code)
+        deps = self._validate_depends_on(depends_on, program_code)
         return self._create_story(program_code, vision_id, title, body, actor_id,
             correlation_id, mvp_id=mvp_id, parent_story_id=parent_story_id,
-            tier=tier, labels=list(labels), accountable_po_id=accountable_po_id)
+            tier=tier, labels=list(labels), depends_on=deps, accountable_po_id=accountable_po_id)
 
     @atomic
     def update_story(self, story_id: str, *, title: str | None = None, body: str | None = None,
-                     tier: str | None = None, labels: list | None = None, actor_id: str | None = None,
+                     tier: str | None = None, labels: list | None = None,
+                     depends_on: list | None = None, actor_id: str | None = None,
                      correlation_id: str | None = None) -> dict:
         changes = {key: value for key, value in
-                   (('title', title), ('body', body), ('tier', tier), ('labels', labels))
+                   (('title', title), ('body', body), ('tier', tier), ('labels', labels), ('depends_on', depends_on))
                    if value is not None}
         for value in (title, body):
             if value is not None and not isinstance(value, str):
@@ -243,13 +310,23 @@ class AgileStore(PlanningStoreMixin, GovernanceStoreMixin):
             raise ValueError('invalid_labels')
         if labels is not None:
             changes['labels'] = list(labels)
+        locked_prog: str | None = None
+        if depends_on is not None:
+            prog_rows = self._all('SELECT program_code FROM stories WHERE id = %s', (story_id,))
+            if prog_rows:
+                locked_prog = str(prog_rows[0]['program_code'])
+                self._lock_program_depends(locked_prog)
         story = self._get('stories', story_id)
+        if locked_prog is not None and str(story['program_code']) != locked_prog:
+            raise ValueError('story_program_changed')
         if story['status'] == 'done':
             raise PermissionError('done_story_immutable')
+        if depends_on is not None:
+            changes['depends_on'] = self._validate_depends_on(depends_on, story['program_code'], self_id=story_id)
         assignments = [sql.SQL('{} = %s').format(sql.Identifier(key)) for key in changes]
         assignments.extend((sql.SQL('current_version = current_version + 1'),
                             sql.SQL('updated_at = now()')))
-        values = [Jsonb(value) if key == 'labels' else value
+        values = [Jsonb(value) if (key in ('labels', 'depends_on') and value is not None) else value
                   for key, value in changes.items()]
         row = self._one(sql.SQL('UPDATE stories SET {} WHERE id = %s RETURNING *').format(
             sql.SQL(', ').join(assignments)), (*values, story_id))
@@ -357,12 +434,27 @@ class AgileStore(PlanningStoreMixin, GovernanceStoreMixin):
             WHERE (%s::text IS NULL OR program_code = %s) ORDER BY created_at, id''',
             (program_code, program_code))
 
+    def _attach_depends_on_open(self, rows: list[dict]) -> list[dict]:
+        all_dep_ids = sorted({
+            str(dep_id)
+            for row in rows
+            if isinstance(row.get('depends_on'), list)
+            for dep_id in row['depends_on']
+            if isinstance(dep_id, str) and dep_id
+        })
+        statuses: dict[str, str] = {}
+        if all_dep_ids:
+            dep_rows = self._all('SELECT id, status FROM stories WHERE id = ANY(%s)', (all_dep_ids,))
+            statuses = {str(r['id']): str(r['status']) for r in dep_rows}
+        return _compute_depends_on_open(rows, statuses)
+
     @atomic
     def list_sprint_stories(self, sprint_id: str) -> list:
         self._get('sprints', sprint_id)
-        return self._all('''SELECT ss.position, s.* FROM sprint_stories ss
+        rows = self._all('''SELECT ss.position, s.* FROM sprint_stories ss
             JOIN stories s ON s.id = ss.story_id
             WHERE ss.sprint_id = %s ORDER BY ss.position, s.id''', (sprint_id,))
+        return self._attach_depends_on_open(rows)
 
     @atomic
     def lint_story(self, story_id: str) -> dict:

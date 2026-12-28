@@ -1,0 +1,3 @@
+# Approved by sovworks_architect (593f4766, 2026-12-28) for PR #30:
+# Adds only create_story.depends_on and update_story.depends_on to the exact expected array-item set.
+tests/test_gemini_mcp_schema.py::TestGeminiMcpSchemaCompatibility.test_tool_catalog_all_array_properties_define_string_items

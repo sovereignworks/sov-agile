@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   test-pg17:
-    runs-on: ${{ vars.SOV_RUNNER_LABEL || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     services:
       postgres:
         image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
@@ -66,5 +66,5 @@ jobs:
           CHANGED=$(git diff --name-only "$BASE_SHA"...HEAD -- 'tests/*.py')
           if [ -n "$CHANGED" ]; then
             for f in $CHANGED; do python3 -W error -m sov_qa.test_gate "$f"; done
-            python3 -W error -m sov_qa.red_green_gate --repo . --base "$BASE_SHA" --test-cmd python3 -W error -m unittest discover -s tests -v
+            python3 -W error -m sov_qa.red_green_gate --repo . --base "$BASE_SHA" --pass-env SOV_AGILE_TEST_DSN --pass-env SOV_AGILE_RUNTIME_DSN --test-cmd python3 -W error -m unittest discover -s tests -v
           fi

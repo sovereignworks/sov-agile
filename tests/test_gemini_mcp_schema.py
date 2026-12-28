@@ -27,6 +27,8 @@ class TestGeminiMcpSchemaCompatibility(unittest.TestCase):
         expected = {
             "create_story.labels",
             "update_story.labels",
+            "create_story.depends_on",
+            "update_story.depends_on",
             "rank_stories.ordered_story_ids",
             "plan_sprint.story_ids",
             "record_delivery.evidence_ids",
