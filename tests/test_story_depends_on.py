@@ -1,13 +1,15 @@
 """Tests for nullable story depends_on, transitive cycle check, cross-sprint depends_on_open, and PG17."""
 from __future__ import annotations
 
+import inspect
 import os
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
+from sov_agile import store as store_mod
 from sov_agile.server import _validate_args, tool_catalog
-from sov_agile.store import AgileStore, _compute_depends_on_open
+from sov_agile.store import AgileStore
 
 
 class _StubStore(AgileStore):
@@ -35,8 +37,9 @@ class TestStoryDependsOn(unittest.TestCase):
     def test_mcp_schema_and_arg_validation_include_depends_on(self) -> None:
         by_name = {t['name']: t for t in tool_catalog()}
         for op in ('create_story', 'update_story'):
-            prop = by_name[op]['inputSchema']['properties']['depends_on']
-            self.assertEqual(prop['items'], {'type': 'string'})
+            props = by_name[op]['inputSchema']['properties']
+            self.assertIn('depends_on', props)
+            self.assertEqual(props['depends_on']['items'], {'type': 'string'})
         with self.assertRaises(ValueError):
             _validate_args('update_story', {'story_id': 's1', 'depends_on': 's0'})
         with self.assertRaises(ValueError):
@@ -44,11 +47,14 @@ class TestStoryDependsOn(unittest.TestCase):
         _validate_args('update_story', {'story_id': 's1', 'depends_on': ['s0', 's2']})
 
     def test_validate_depends_on_null_empty_self_cross_program_and_cycles(self) -> None:
+        self.assertTrue(hasattr(store_mod, '_compute_depends_on_open'))
+        compute_open = store_mod._compute_depends_on_open
         store = _StubStore(
             {'s0': 'PROG', 's1': 'PROG', 's2': 'PROG', 'other': 'OTHER'},
             graph={'s1': ['s0'], 's2': ['s1']},
             statuses={'s0': 'done', 's1': 'in_progress', 'ext': 'backlog'},
         )
+        self.assertTrue(hasattr(store, '_validate_depends_on'))
         self.assertIsNone(store._validate_depends_on(None, 'PROG', self_id='s0'))
         self.assertEqual(store._validate_depends_on([], 'PROG', self_id='s0'), [])
         self.assertEqual(store._validate_depends_on(['s0', ' s0 '], 'PROG', self_id='s1'), ['s0'])
@@ -62,7 +68,7 @@ class TestStoryDependsOn(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'dependency_cycle_forbidden'):
             store._validate_depends_on(['s2'], 'PROG', self_id='s0')
         # Cross-sprint depends_on_open marks only non-verified/non-done prerequisites!
-        attached = _compute_depends_on_open([
+        attached = compute_open([
             {'id': 'a', 'depends_on': None},
             {'id': 'b', 'depends_on': []},
             {'id': 'c', 'depends_on': ['s0', 's1', 'ext']},
@@ -75,6 +81,7 @@ class TestStoryDependsOnPG17(unittest.TestCase):
     def test_pg17_null_vs_empty_preserve_cycle_and_cross_sprint_open(self) -> None:
         dsn = os.environ['SOV_AGILE_TEST_DSN']
         store = AgileStore(dsn)
+        self.assertIn('depends_on', inspect.signature(store.create_story).parameters)
         prog = f'DEP_{os.getpid()}'
         store.upsert_program(prog, 'Dep Test')
         vis = store.create_vision(prog, 'V1', 'body')
@@ -97,6 +104,7 @@ class TestStoryDependsOnPG17(unittest.TestCase):
     def test_pg17_concurrent_opposite_updates_no_deadlock_no_cycle(self) -> None:
         dsn = os.environ['SOV_AGILE_TEST_DSN']
         setup = AgileStore(dsn)
+        self.assertIn('depends_on', inspect.signature(setup.create_story).parameters)
         prog = f'DEPRACE_{os.getpid()}'
         setup.upsert_program(prog, 'Dep Race Test')
         vis = setup.create_vision(prog, 'V1', 'body')
