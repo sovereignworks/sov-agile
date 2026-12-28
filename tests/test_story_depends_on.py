@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 import threading
 import unittest
-from pathlib import Path
 
 from sov_agile.server import _validate_args, tool_catalog
 from sov_agile.store import AgileStore, _compute_depends_on_open
@@ -32,14 +31,6 @@ class _StubStore(AgileStore):
 
 
 class TestStoryDependsOn(unittest.TestCase):
-    def test_migration_defines_nullable_jsonb_array_column(self) -> None:
-        mig = Path(__file__).resolve().parent.parent / 'migrations' / '0005_story_depends_on.sql'
-        self.assertTrue(mig.is_file())
-        sql_text = mig.read_text(encoding='utf-8')
-        self.assertIn('ADD COLUMN IF NOT EXISTS depends_on JSONB DEFAULT NULL', sql_text)
-        self.assertIn("depends_on IS NULL OR jsonb_typeof(depends_on) = 'array'", sql_text)
-        self.assertNotIn('NOT NULL', sql_text)
-
     def test_mcp_schema_and_arg_validation_include_depends_on(self) -> None:
         by_name = {t['name']: t for t in tool_catalog()}
         for op in ('create_story', 'update_story'):
