@@ -310,11 +310,15 @@ class AgileStore(PlanningStoreMixin, GovernanceStoreMixin):
             raise ValueError('invalid_labels')
         if labels is not None:
             changes['labels'] = list(labels)
+        locked_prog: str | None = None
         if depends_on is not None:
             prog_rows = self._all('SELECT program_code FROM stories WHERE id = %s', (story_id,))
             if prog_rows:
-                self._lock_program_depends(str(prog_rows[0]['program_code']))
+                locked_prog = str(prog_rows[0]['program_code'])
+                self._lock_program_depends(locked_prog)
         story = self._get('stories', story_id)
+        if locked_prog is not None and str(story['program_code']) != locked_prog:
+            raise ValueError('story_program_changed')
         if story['status'] == 'done':
             raise PermissionError('done_story_immutable')
         if depends_on is not None:
