@@ -33,7 +33,7 @@ class _StubStore(AgileStore):
 
 class TestStoryDependsOn(unittest.TestCase):
     def test_migration_defines_nullable_jsonb_array_column(self) -> None:
-        mig = Path(__file__).resolve().parent.parent / 'migrations' / '0004_story_depends_on.sql'
+        mig = Path(__file__).resolve().parent.parent / 'migrations' / '0005_story_depends_on.sql'
         self.assertTrue(mig.is_file())
         sql_text = mig.read_text(encoding='utf-8')
         self.assertIn('ADD COLUMN IF NOT EXISTS depends_on JSONB DEFAULT NULL', sql_text)

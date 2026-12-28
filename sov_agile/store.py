@@ -417,7 +417,6 @@ class AgileStore(PlanningStoreMixin, GovernanceStoreMixin):
             WHERE (%s::text IS NULL OR program_code = %s) ORDER BY created_at, id''',
             (program_code, program_code))
 
-    @atomic
     def _attach_depends_on_open(self, rows: list[dict]) -> list[dict]:
         all_dep_ids = sorted({
             str(dep_id)
@@ -432,6 +431,7 @@ class AgileStore(PlanningStoreMixin, GovernanceStoreMixin):
             statuses = {str(r['id']): str(r['status']) for r in dep_rows}
         return _compute_depends_on_open(rows, statuses)
 
+    @atomic
     def list_sprint_stories(self, sprint_id: str) -> list:
         self._get('sprints', sprint_id)
         rows = self._all('''SELECT ss.position, s.* FROM sprint_stories ss
