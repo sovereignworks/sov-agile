@@ -217,21 +217,40 @@ class AgileStore(PlanningStoreMixin, GovernanceStoreMixin):
         self._event(story, 'created', actor_id, correlation_id, {'status': 'backlog'})
         return story
 
+    def _validate_depends_on(self, depends_on, program_code: str, *, self_id: str | None = None) -> list[str]:
+        if not isinstance(depends_on, (list, tuple)):
+            raise TypeError('invalid_depends_on')
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in depends_on:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError('invalid_depends_on_item')
+            dep_id = item.strip()
+            if self_id is not None and dep_id == self_id:
+                raise ValueError('self_dependency_forbidden')
+            if dep_id not in seen:
+                self._scope('stories', dep_id, program_code)
+                seen.add(dep_id)
+                cleaned.append(dep_id)
+        return cleaned
+
     @atomic
     def create_story(self, program_code: str, vision_id: str, title: str, body: str, *,
                      mvp_id: str | None = None, parent_story_id: str | None = None, tier: str = 'now',
-                     labels: list = (), accountable_po_id: str | None = None,
+                     labels: list = (), depends_on: list = (), accountable_po_id: str | None = None,
                      actor_id: str | None = None, correlation_id: str | None = None) -> dict:
+        deps = self._validate_depends_on(depends_on, program_code)
         return self._create_story(program_code, vision_id, title, body, actor_id,
             correlation_id, mvp_id=mvp_id, parent_story_id=parent_story_id,
-            tier=tier, labels=list(labels), accountable_po_id=accountable_po_id)
+            tier=tier, labels=list(labels), depends_on=deps, accountable_po_id=accountable_po_id)
 
     @atomic
     def update_story(self, story_id: str, *, title: str | None = None, body: str | None = None,
-                     tier: str | None = None, labels: list | None = None, actor_id: str | None = None,
+                     tier: str | None = None, labels: list | None = None,
+                     depends_on: list | None = None, actor_id: str | None = None,
                      correlation_id: str | None = None) -> dict:
         changes = {key: value for key, value in
-                   (('title', title), ('body', body), ('tier', tier), ('labels', labels))
+                   (('title', title), ('body', body), ('tier', tier), ('labels', labels), ('depends_on', depends_on))
                    if value is not None}
         for value in (title, body):
             if value is not None and not isinstance(value, str):
@@ -246,10 +265,12 @@ class AgileStore(PlanningStoreMixin, GovernanceStoreMixin):
         story = self._get('stories', story_id)
         if story['status'] == 'done':
             raise PermissionError('done_story_immutable')
+        if depends_on is not None:
+            changes['depends_on'] = self._validate_depends_on(depends_on, story['program_code'], self_id=story_id)
         assignments = [sql.SQL('{} = %s').format(sql.Identifier(key)) for key in changes]
         assignments.extend((sql.SQL('current_version = current_version + 1'),
                             sql.SQL('updated_at = now()')))
-        values = [Jsonb(value) if key == 'labels' else value
+        values = [Jsonb(value) if key in ('labels', 'depends_on') else value
                   for key, value in changes.items()]
         row = self._one(sql.SQL('UPDATE stories SET {} WHERE id = %s RETURNING *').format(
             sql.SQL(', ').join(assignments)), (*values, story_id))

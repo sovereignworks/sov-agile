@@ -97,6 +97,7 @@ ARRAY_ITEM_SCHEMAS = {
     'story_ids': {'type': 'string'},
     'evidence_ids': {'type': 'string'},
     'labels': {'type': 'string'},
+    'depends_on': {'type': 'string'},
     'related_refs': {'type': 'string'},
     'findings': {'type': 'string'},
 }
@@ -148,7 +149,7 @@ def _validate_args(op, args):
         if not valid:
             raise ValueError('invalid_argument_type')
         if (
-            name in ('ordered_story_ids', 'story_ids', 'evidence_ids', 'labels', 'related_refs')
+            name in ('ordered_story_ids', 'story_ids', 'evidence_ids', 'labels', 'depends_on', 'related_refs')
             and any(not isinstance(item, str) for item in value)
         ):
             raise ValueError('invalid_array_item')
