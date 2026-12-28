@@ -4,8 +4,7 @@ from __future__ import annotations
 import os
 import threading
 import unittest
-
-import psycopg
+from concurrent.futures import ThreadPoolExecutor
 
 from sov_agile.server import _validate_args, tool_catalog
 from sov_agile.store import AgileStore, _compute_depends_on_open
@@ -104,31 +103,25 @@ class TestStoryDependsOnPG17(unittest.TestCase):
         a = setup.create_story(prog, vis['id'], 'A', 'body', depends_on=[])
         b = setup.create_story(prog, vis['id'], 'B', 'body', depends_on=[])
         barrier = threading.Barrier(2)
-        unexpected: list[Exception] = []
 
-        def worker(target_id: str, other_id: str) -> None:
+        def worker(target_id: str, other_id: str) -> int:
             st = AgileStore(dsn)
-            try:
-                barrier.wait(timeout=10)
-                for i in range(20):
-                    deps = [other_id] if (i % 2 == 0) else []
-                    try:
-                        st.update_story(target_id, depends_on=deps)
-                    except ValueError as exc:
-                        if str(exc) != 'dependency_cycle_forbidden':
-                            unexpected.append(exc)
-            except (psycopg.Error, ValueError, RuntimeError, OSError, threading.BrokenBarrierError) as exc:
-                unexpected.append(exc)
+            barrier.wait(timeout=10)
+            cycles = 0
+            for i in range(20):
+                deps = [other_id] if (i % 2 == 0) else []
+                try:
+                    st.update_story(target_id, depends_on=deps)
+                except ValueError as exc:
+                    self.assertEqual(str(exc), 'dependency_cycle_forbidden')
+                    cycles += 1
+            return cycles
 
-        t1 = threading.Thread(target=worker, args=(a['id'], b['id']))
-        t2 = threading.Thread(target=worker, args=(b['id'], a['id']))
-        t1.start()
-        t2.start()
-        t1.join(timeout=30)
-        t2.join(timeout=30)
-        self.assertFalse(t1.is_alive())
-        self.assertFalse(t2.is_alive())
-        self.assertEqual(unexpected, [], f'unexpected errors: {unexpected!r}')
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(worker, a['id'], b['id'])
+            f2 = pool.submit(worker, b['id'], a['id'])
+            f1.result(timeout=30)
+            f2.result(timeout=30)
         # Verify no cycle exists at the end (A -> B and B -> A cannot both hold).
         by_id = {row['id']: row for row in setup.query_backlog(program_code=prog)}
         final_a = by_id[a['id']]
