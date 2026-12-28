@@ -226,9 +226,15 @@ class AgileStore(PlanningStoreMixin, GovernanceStoreMixin):
         self._event(story, 'created', actor_id, correlation_id, {'status': 'backlog'})
         return story
 
+    def _lock_program_depends(self, program_code: str) -> None:
+        self._one(
+            'SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))',
+            (f'sov_agile:depends_on:{program_code}',),
+        )
+
     def _load_program_depends_map(self, program_code: str) -> dict[str, list[str]]:
         rows = self._all(
-            'SELECT id, depends_on FROM stories WHERE program_code = %s FOR UPDATE',
+            'SELECT id, depends_on FROM stories WHERE program_code = %s',
             (program_code,),
         )
         return {
@@ -266,9 +272,10 @@ class AgileStore(PlanningStoreMixin, GovernanceStoreMixin):
             if self_id is not None and dep_id == self_id:
                 raise ValueError('self_dependency_forbidden')
             if dep_id not in seen:
-                self._scope('stories', dep_id, program_code)
                 seen.add(dep_id)
                 cleaned.append(dep_id)
+        for dep_id in sorted(seen):
+            self._scope('stories', dep_id, program_code)
         if self_id is not None:
             self._assert_no_dependency_cycle(self_id, cleaned, program_code)
         return cleaned
@@ -278,6 +285,8 @@ class AgileStore(PlanningStoreMixin, GovernanceStoreMixin):
                      mvp_id: str | None = None, parent_story_id: str | None = None, tier: str = 'now',
                      labels: list = (), depends_on: list | None = None, accountable_po_id: str | None = None,
                      actor_id: str | None = None, correlation_id: str | None = None) -> dict:
+        if depends_on is not None:
+            self._lock_program_depends(program_code)
         deps = self._validate_depends_on(depends_on, program_code)
         return self._create_story(program_code, vision_id, title, body, actor_id,
             correlation_id, mvp_id=mvp_id, parent_story_id=parent_story_id,
@@ -301,6 +310,10 @@ class AgileStore(PlanningStoreMixin, GovernanceStoreMixin):
             raise ValueError('invalid_labels')
         if labels is not None:
             changes['labels'] = list(labels)
+        if depends_on is not None:
+            prog_rows = self._all('SELECT program_code FROM stories WHERE id = %s', (story_id,))
+            if prog_rows:
+                self._lock_program_depends(str(prog_rows[0]['program_code']))
         story = self._get('stories', story_id)
         if story['status'] == 'done':
             raise PermissionError('done_story_immutable')

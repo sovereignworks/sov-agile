@@ -5,6 +5,8 @@ import os
 import threading
 import unittest
 
+import psycopg
+
 from sov_agile.server import _validate_args, tool_catalog
 from sov_agile.store import AgileStore, _compute_depends_on_open
 
@@ -92,6 +94,50 @@ class TestStoryDependsOnPG17(unittest.TestCase):
         store.update_story(s1['id'], depends_on=[s0['id']])
         with self.assertRaisesRegex(ValueError, 'dependency_cycle_forbidden'):
             store.update_story(s0['id'], depends_on=[s2['id']])
+
+    def test_pg17_concurrent_opposite_updates_no_deadlock_no_cycle(self) -> None:
+        dsn = os.environ['SOV_AGILE_TEST_DSN']
+        setup = AgileStore(dsn)
+        prog = f'DEPRACE_{os.getpid()}'
+        setup.upsert_program(prog, 'Dep Race Test')
+        vis = setup.create_vision(prog, 'V1', 'body')
+        a = setup.create_story(prog, vis['id'], 'A', 'body', depends_on=[])
+        b = setup.create_story(prog, vis['id'], 'B', 'body', depends_on=[])
+        barrier = threading.Barrier(2)
+        unexpected: list[Exception] = []
+
+        def worker(target_id: str, other_id: str) -> None:
+            st = AgileStore(dsn)
+            try:
+                barrier.wait(timeout=10)
+                for i in range(20):
+                    deps = [other_id] if (i % 2 == 0) else []
+                    try:
+                        st.update_story(target_id, depends_on=deps)
+                    except ValueError as exc:
+                        if str(exc) != 'dependency_cycle_forbidden':
+                            unexpected.append(exc)
+            except (psycopg.Error, ValueError, RuntimeError, OSError, threading.BrokenBarrierError) as exc:
+                unexpected.append(exc)
+
+        t1 = threading.Thread(target=worker, args=(a['id'], b['id']))
+        t2 = threading.Thread(target=worker, args=(b['id'], a['id']))
+        t1.start()
+        t2.start()
+        t1.join(timeout=30)
+        t2.join(timeout=30)
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
+        self.assertEqual(unexpected, [], f'unexpected errors: {unexpected!r}')
+        # Verify no cycle exists at the end (A -> B and B -> A cannot both hold).
+        by_id = {row['id']: row for row in setup.query_backlog(program_code=prog)}
+        final_a = by_id[a['id']]
+        final_b = by_id[b['id']]
+        self.assertFalse(
+            (b['id'] in (final_a['depends_on'] or []))
+            and (a['id'] in (final_b['depends_on'] or [])),
+            f'cycle detected: A={final_a["depends_on"]} B={final_b["depends_on"]}',
+        )
 
 
 if __name__ == '__main__':

@@ -103,6 +103,20 @@ ARRAY_ITEM_SCHEMAS = {
 }
 
 
+TOOL_DESCRIPTIONS = {
+    'create_story': (
+        'create story. depends_on: NULL/omitted=unverified (sprint order), []=independent, '
+        '[...]=prerequisite story IDs. Do not write cross-sprint prerequisites until sov_qa '
+        'reads depends_on_open (currently held as unknown_dependency).'
+    ),
+    'update_story': (
+        'update story. depends_on: omitting/null preserves the existing value (once set, '
+        'cannot reset back to NULL; pass [] to mark independent). Do not write cross-sprint '
+        'prerequisites until sov_qa reads depends_on_open (currently held as unknown_dependency).'
+    ),
+}
+
+
 def tool_catalog() -> list:
     tools = []
     for op in OPERATIONS:
@@ -121,7 +135,7 @@ def tool_catalog() -> list:
             elif parameter.default is not Parameter.empty:
                 field['default'] = parameter.default
             properties[name] = field
-        tools.append({'name': op, 'description': op.replace('_', ' '), 'inputSchema': {
+        tools.append({'name': op, 'description': TOOL_DESCRIPTIONS.get(op, op.replace('_', ' ')), 'inputSchema': {
             'type': 'object', 'properties': properties, 'required': required,
             'additionalProperties': False,
         }})
